@@ -30,7 +30,6 @@ min_armor_ratio: 1
 max_armor_ratio: 5
 max_side_ratio: 1.5
 max_rectangular_error: 25 # degree
-min_confidence: 0.8
 
 #####-----tracker参数-----#####
 min_detect_count: 5
@@ -43,8 +42,6 @@ pitch_offset: -1.4 # degree 2
 comming_angle: 60 # degree
 leaving_angle: 20 # degree
 decision_speed: 8 # rad/s
-high_speed_delay_time: 0.030 # s
-low_speed_delay_time: 0.015 # s
 
 #####-----shooter参数-----#####
 first_tolerance: 3 # 近距离射击容差，degree
@@ -115,7 +112,5 @@ detect:
   standard_fanblade_path: ./assets/standard_fanblade.jpg
 
 #####-----buff_aimer参数-----#####
-aim_time: 0.150         # s
 wait_time: 0.300        # s
-command_fire_gap: 0.080 # s
 predict_time: 0.150     # s

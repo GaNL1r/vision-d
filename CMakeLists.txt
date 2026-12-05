@@ -12,10 +12,13 @@ find_package(Eigen3 REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(nlohmann_json REQUIRED)
-set(OpenVINO_DIR "/opt/intel/openvino_2024.6.0/runtime/cmake/")
-find_package(OpenVINO REQUIRED)
+option(SRM_VISION_BUILD_HARDWARE "Build inference and hardware executables" ON)
+if(SRM_VISION_BUILD_HARDWARE)
+    set(OpenVINO_DIR "/opt/intel/openvino_2024.6.0/runtime/cmake/" CACHE PATH "OpenVINO CMake package directory")
+    find_package(OpenVINO REQUIRED)
+endif()
 option(SRM_VISION_ENABLE_ROS2 "Build ROS2 navigation publishing support" ON)
-if(SRM_VISION_ENABLE_ROS2)
+if(SRM_VISION_BUILD_HARDWARE AND SRM_VISION_ENABLE_ROS2)
     find_package(ament_cmake QUIET)
     find_package(rclcpp QUIET)
     find_package(std_msgs QUIET)
@@ -28,10 +31,61 @@ include_directories(${PROJECT_SOURCE_DIR})
 
 
 add_subdirectory(tools)
-add_subdirectory(io)
 add_subdirectory(tasks/auto_aim)
-add_subdirectory(tasks/auto_buff)
-add_subdirectory(tasks/omniperception)
+if(SRM_VISION_BUILD_HARDWARE)
+    add_subdirectory(io)
+    add_subdirectory(tasks/auto_buff)
+    add_subdirectory(tasks/omniperception)
+endif()
+
+##################hardware-independent targets##################
+include(CTest)
+# 纯瞄准协调层不依赖相机和串口，离线测试与真机入口复用同一实现。
+add_library(sentry_auto_aim_pipeline STATIC src/sentry_auto_aim/aim_pipeline.cpp)
+target_link_libraries(sentry_auto_aim_pipeline PUBLIC auto_aim_core tools ${OpenCV_LIBS})
+
+add_executable(auto_aim_model_test tests/auto_aim_model_test.cpp)
+target_link_libraries(auto_aim_model_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim_core tools)
+add_test(NAME auto_aim_model_test COMMAND auto_aim_model_test)
+set_tests_properties(auto_aim_model_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(frame_sequence_gap_test tests/frame_sequence_gap_test.cpp)
+add_test(NAME frame_sequence_gap_test COMMAND frame_sequence_gap_test)
+
+add_executable(feedback_buffer_test tests/feedback_buffer_test.cpp)
+target_link_libraries(feedback_buffer_test Eigen3::Eigen)
+add_test(NAME feedback_buffer_test COMMAND feedback_buffer_test)
+
+add_executable(gimbal_protocol_test tests/gimbal_protocol_test.cpp)
+add_test(NAME gimbal_protocol_test COMMAND gimbal_protocol_test)
+
+# 设备无关回归覆盖入口拆出的纯轨迹、诊断和空目标控制契约。
+add_executable(sentry_aim_core_test
+    tests/sentry_aim_core_test.cpp
+    src/sentry_auto_aim/frame_telemetry.cpp
+)
+target_link_libraries(sentry_aim_core_test
+    ${OpenCV_LIBS} fmt::fmt yaml-cpp sentry_auto_aim_pipeline tools nlohmann_json::nlohmann_json)
+add_test(NAME sentry_aim_core_test
+    COMMAND sentry_aim_core_test "${CMAKE_CURRENT_SOURCE_DIR}/configs/sentry_srm.yaml")
+set_tests_properties(sentry_aim_core_test PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+add_executable(planner_test_offline tests/planner_test_offline.cpp)
+target_link_libraries(planner_test_offline ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim_core tools)
+
+add_executable(planner_tx_gate_test tests/planner_tx_gate_test.cpp)
+target_link_libraries(planner_tx_gate_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim_core tools)
+add_test(NAME planner_tx_gate_test COMMAND planner_tx_gate_test)
+set_tests_properties(planner_tx_gate_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(planner_tx_jsonl_replay tools/planner_tx_jsonl_replay.cpp)
+target_link_libraries(planner_tx_jsonl_replay ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim_core tools nlohmann_json::nlohmann_json)
+
+add_executable(planner_reference_jsonl_replay tools/planner_reference_jsonl_replay.cpp)
+target_link_libraries(planner_reference_jsonl_replay ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim_core tools nlohmann_json::nlohmann_json)
+
+if(SRM_VISION_BUILD_HARDWARE)
 
 ####################src###################
 add_executable(standard src/standard.cpp)
@@ -73,15 +127,6 @@ target_link_libraries(capture_uvc_handeye ${OpenCV_LIBS} fmt::fmt yaml-cpp uvc_c
 target_link_libraries(calibrate_uvc_handeye ${OpenCV_LIBS} fmt::fmt yaml-cpp uvc_calibration tools)
 
 ##################tests##################
-include(CTest)
-add_executable(auto_aim_model_test tests/auto_aim_model_test.cpp)
-target_link_libraries(auto_aim_model_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools)
-add_test(NAME auto_aim_model_test COMMAND auto_aim_model_test)
-set_tests_properties(auto_aim_model_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-
-add_executable(frame_sequence_gap_test tests/frame_sequence_gap_test.cpp)
-add_test(NAME frame_sequence_gap_test COMMAND frame_sequence_gap_test)
-
 add_executable(auto_aim_test tests/auto_aim_test.cpp)
 add_executable(auto_buff_test tests/auto_buff_test.cpp)
 add_executable(camera_detect_test tests/camera_detect_test.cpp)
@@ -119,36 +164,21 @@ target_link_libraries(minimum_vision_system ${OpenCV_LIBS} fmt::fmt yaml-cpp too
 add_executable(gimbal_test tests/gimbal_test.cpp)
 target_link_libraries(gimbal_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
 
-add_executable(feedback_buffer_test tests/feedback_buffer_test.cpp)
-target_link_libraries(feedback_buffer_test Eigen3::Eigen)
-add_test(NAME feedback_buffer_test COMMAND feedback_buffer_test)
-
-add_executable(gimbal_protocol_test tests/gimbal_protocol_test.cpp)
-add_test(NAME gimbal_protocol_test COMMAND gimbal_protocol_test)
-
 add_executable(planner_test tests/planner_test.cpp)
 target_link_libraries(planner_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
-
-add_executable(planner_test_offline tests/planner_test_offline.cpp)
-target_link_libraries(planner_test_offline ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
-
-add_executable(planner_tx_gate_test tests/planner_tx_gate_test.cpp)
-target_link_libraries(planner_tx_gate_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
-add_test(NAME planner_tx_gate_test COMMAND planner_tx_gate_test)
-set_tests_properties(planner_tx_gate_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-
-add_executable(planner_tx_jsonl_replay tools/planner_tx_jsonl_replay.cpp)
-target_link_libraries(planner_tx_jsonl_replay ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io nlohmann_json::nlohmann_json)
-
-add_executable(planner_reference_jsonl_replay tools/planner_reference_jsonl_replay.cpp)
-target_link_libraries(planner_reference_jsonl_replay ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io nlohmann_json::nlohmann_json)
 
 add_executable(sentry_multithread src/sentry_multithread.cpp)
 target_link_libraries(sentry_multithread fmt::fmt yaml-cpp auto_aim omniperception tools io ${OpenCV_LIBS})
 
 # 独立自瞄入口，不依赖全向感知模块。
-add_executable(sentry_auto_aim_test src/sentry_auto_aim_test.cpp)
-target_link_libraries(sentry_auto_aim_test fmt::fmt yaml-cpp auto_aim tools io ${OpenCV_LIBS})
+add_executable(sentry_auto_aim_test
+    src/sentry_auto_aim_test.cpp
+    src/sentry_auto_aim/frame_capture_worker.cpp
+    src/sentry_auto_aim/options.cpp
+    src/sentry_auto_aim/run_summary.cpp
+    src/sentry_auto_aim/frame_telemetry.cpp
+)
+target_link_libraries(sentry_auto_aim_test fmt::fmt yaml-cpp auto_aim sentry_auto_aim_pipeline tools io async_video_recorder ${OpenCV_LIBS})
 
 # 使用已录制视频离线测量 YOLO 检测吞吐，不启动 Tracker 或设备通信。
 add_executable(yolo_video_benchmark tools/yolo_video_benchmark.cpp)
@@ -171,3 +201,4 @@ if(SRM_VISION_ENABLE_ROS2 AND ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FO
 else()
     message(STATUS "ROS2 environment not found, skipping ROS2-related code.")
 endif()
+endif()  # SRM_VISION_BUILD_HARDWARE

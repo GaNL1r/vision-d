@@ -81,7 +81,6 @@ min_armor_ratio: 1
 max_armor_ratio: 5
 max_side_ratio: 1.5
 max_rectangular_error: 25 # degree
-min_confidence: 0.7
 
 #####-----USB云台通信参数-----#####
 com_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_206C327D4232-if00"
@@ -169,8 +168,6 @@ left_yaw_offset: -1
 right_yaw_offset: -0.6
 decision_speed: 10 # rad/s
 aim_lateral_velocity_tau_ms: 100 # ms；仅平滑瞄准预测的横向速度，0 为关闭
-high_speed_delay_time: 0.026 # 旧版固定延迟项；移植后的 Aimer 按帧时间戳预测，不再读取
-low_speed_delay_time: 0.010 # 旧版固定延迟项；移植后的 Aimer 按帧时间戳预测，不再读取
 
 #####-----Planner参数-----#####
 # 复用 SRM real_auto_aim.yaml 的响应延迟估计；换板预览提前量仍关闭。
@@ -229,3 +226,24 @@ pnp_branch_hysteresis_cost: 0.05 # 无量纲迟滞带；上一分支代价进入
 
 R_camera2gimbal: [0.0065849518848245742, 0.037115054746220011, 0.99928930301553598, -0.99993886587309844, 0.0091212003362794846, 0.0062504576511533474, -0.0088827318487916043, -0.999269371298661, 0.037172848415256143]
 t_camera2gimbal: [0.14692931157414649, 0.001445401520737963, 0.054916484695655]
+# 入口运行参数集中管理；测试入口和多线程入口分开配置，避免 TX 开关相互影响。
+runtime:
+  sentry_auto_aim_test:
+    enable_tx: false
+    enable_fire: false
+    show: false
+    debug_udp: false
+    debug_jsonl_path: logs/sentry_auto_aim_srm.jsonl
+    record_video_path: ""
+    gimbal_sweep:
+      enabled: false
+      yaw_amplitude_deg: 2.0 # 度，最大 3 度
+      pitch_amplitude_deg: 1.0 # 度，最大 2 度
+      period_s: 8.0 # 秒，范围 4～12 秒
+      duration_s: 32.0 # 秒，至少两个周期且不超过 120 秒
+  sentry_multithread:
+    enable_tx: false
+    enable_fire: false
+    debug: false
+    detection_view: false
+    view_camera: front

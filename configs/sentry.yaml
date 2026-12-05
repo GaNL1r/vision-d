@@ -79,7 +79,6 @@ min_armor_ratio: 1
 max_armor_ratio: 5
 max_side_ratio: 1.5
 max_rectangular_error: 25 # degree
-min_confidence: 0.8
 
 #####-----USB云台通信参数-----#####
 com_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_206C327D4232-if00"
@@ -161,8 +160,6 @@ leaving_angle: 20 # degree
 left_yaw_offset: -1
 right_yaw_offset: -0.6
 decision_speed: 10 # rad/s
-high_speed_delay_time: 0.026 # 旧版固定延迟项；移植后的 Aimer 按帧时间戳预测，不再读取
-low_speed_delay_time: 0.010 # 旧版固定延迟项；移植后的 Aimer 按帧时间戳预测，不再读取
 
 #####-----Planner参数-----#####
 # MPC 权重与约束；哨兵云台响应延迟未实测，额外响应补偿和预览提前量先关闭。
@@ -202,3 +199,24 @@ pnp_lightbar_length: 0.056 # m，沿用原 Solver 的 56 mm 有效灯条长度
 # 标定板同竖直摆放时的偏角: yaw11.36 pitch7.38 roll0.83 degree
 R_camera2gimbal: [-0.02943460703555785, 0.0052379785200594667, 0.99955298383311619, -0.99956599593985174, -0.0013479215865163055, -0.029427926671258341, 0.0011931761959813833, -0.99998537323723913, 0.0052753807583291934]
 t_camera2gimbal: [-0.038221732177855426, -0.0072747106983809132, 0.14118517902311795]
+# 入口运行参数集中管理；测试入口和多线程入口分开配置，避免 TX 开关相互影响。
+runtime:
+  sentry_auto_aim_test:
+    enable_tx: false
+    enable_fire: false
+    show: false
+    debug_udp: false
+    debug_jsonl_path: logs/sentry_auto_aim.jsonl
+    record_video_path: ""
+    gimbal_sweep:
+      enabled: false
+      yaw_amplitude_deg: 2.0 # 度，最大 3 度
+      pitch_amplitude_deg: 1.0 # 度，最大 2 度
+      period_s: 8.0 # 秒，范围 4～12 秒
+      duration_s: 32.0 # 秒，至少两个周期且不超过 120 秒
+  sentry_multithread:
+    enable_tx: false
+    enable_fire: false
+    debug: false
+    detection_view: false
+    view_camera: front

@@ -857,16 +857,16 @@ std::list<Target> Tracker::track(
   return targets;
 }
 
-std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
-  const std::vector<omniperception::DetectionResult> & detection_queue, std::list<Armor> & armors,
+std::tuple<DetectionResult, std::list<Target>> Tracker::track(
+  const std::vector<DetectionResult> & detection_queue, std::list<Armor> & armors,
   std::chrono::steady_clock::time_point t, bool use_enemy_color)
 {
   association_debug_ = AssociationDebug{};
   uvl_frame_trace_ = UVLFrameTrace{};
   observation_accepted_ = false;
   rejected_unknown_geometry_ = false;
-  omniperception::DetectionResult switch_target{std::list<Armor>(), t, 0, 0};
-  omniperception::DetectionResult temp_target{std::list<Armor>(), t, 0, 0};
+  DetectionResult switch_target{std::list<Armor>(), t, 0, 0};
+  DetectionResult temp_target{std::list<Armor>(), t, 0, 0};
   if (!detection_queue.empty()) {
     temp_target = detection_queue.front();
   }
@@ -915,7 +915,7 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
     state_ == "tracking" && !temp_target.armors.empty() &&
     temp_target.armors.front().priority < target_.priority && target_.convergened()) {
     state_ = "switching";
-    switch_target = omniperception::DetectionResult{
+    switch_target = DetectionResult{
       temp_target.armors, t, temp_target.delta_yaw, temp_target.delta_pitch};
     omni_target_priority_ = temp_target.armors.front().priority;
     found = false;

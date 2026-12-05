@@ -7,8 +7,8 @@
 #include <cstddef>
 #include <list>
 
-#include "io/cboard.hpp"
 #include "io/command.hpp"
+#include "io/shoot_mode.hpp"
 #include "target.hpp"
 
 namespace auto_aim

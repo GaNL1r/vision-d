@@ -1,6 +1,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "io/camera.hpp"
@@ -40,15 +42,31 @@ using namespace std::chrono;
 
 const std::string keys =
   "{help h usage ? |                     | 输出命令行参数说明}"
-  "{debug d          | false               | 启用调试可视化}"
-  "{enable-tx        | false               | 启用云台指令发送，默认关闭}"
-  "{enable-fire      | false               | 启用火控请求，必须同时启用 --enable-tx}"
-  "{detection-view   | false               | 仅显示原始检测状态}"
-  "{view-camera      | front               | 检测画面: front/left/right}"
   "{@config-path   | configs/sentry.yaml | 位置参数，yaml配置文件路径 }";
 
 namespace
 {
+void reject_runtime_cli_options(int argc, char * const argv[])
+{
+  // OpenCV 会忽略未知参数；运行开关迁入 YAML 后必须显式报错，避免旧参数静默失效。
+  constexpr std::array<const char *, 5> moved_options{
+    "--debug", "-d", "--enable-tx", "--enable-fire", "--detection-view"};
+  for (int index = 1; index < argc; ++index) {
+    const std::string argument(argv[index]);
+    const bool moved_option = std::any_of(
+      moved_options.begin(), moved_options.end(), [&argument](const char * option) {
+        const std::string prefix = std::string(option) + "=";
+        return argument == option || argument.rfind(prefix, 0) == 0;
+      });
+    if (moved_option || argument == "--view-camera" ||
+      argument.rfind("--view-camera=", 0) == 0)
+    {
+      throw std::invalid_argument(
+        "Runtime options moved to runtime.sentry_multithread in YAML");
+    }
+  }
+}
+
 std::vector<const io::CameraConfig *> validate_camera_topology(
   const std::vector<io::CameraConfig> & cameras)
 {
@@ -156,17 +174,39 @@ int main(int argc, char * argv[])
     cli.printErrors();
     return 2;
   }
-  const auto enable_tx = cli.get<bool>("enable-tx");
-  const auto enable_fire = cli.get<bool>("enable-fire");
+  reject_runtime_cli_options(argc, argv);
+  auto config_path = cli.get<std::string>(0);
+  auto yaml = tools::load(config_path);
+  const YAML::Node runtime_root = yaml["runtime"];
+  if (runtime_root && !runtime_root.IsMap()) {
+    throw std::invalid_argument("runtime must be a YAML map");
+  }
+  YAML::Node runtime(YAML::NodeType::Map);
+  if (runtime_root) {
+    const auto configured_runtime = runtime_root["sentry_multithread"];
+    if (configured_runtime) runtime = configured_runtime;
+  }
+  if (runtime && !runtime.IsMap()) {
+    throw std::invalid_argument("runtime.sentry_multithread must be a YAML map");
+  }
+  const auto read_runtime_bool = [&runtime](const char * key, bool fallback) {
+    const auto value = runtime[key];
+    return value ? value.as<bool>() : fallback;
+  };
+  const auto read_runtime_string = [&runtime](const char * key, const char * fallback) {
+    const auto value = runtime[key];
+    return value ? value.as<std::string>() : std::string(fallback);
+  };
+  const auto enable_tx = read_runtime_bool("enable_tx", false);
+  const auto enable_fire = read_runtime_bool("enable_fire", false);
+  const auto debug = read_runtime_bool("debug", false);
+  const auto detection_view = read_runtime_bool("detection_view", false);
+  const auto view_camera = read_runtime_string("view_camera", "front");
   // 火控位依赖控制 TX，禁止只启用开火而不发送云台指令。
   if (enable_fire && !enable_tx) {
-    throw std::invalid_argument("--enable-fire requires --enable-tx");
+    throw std::invalid_argument(
+      "runtime.sentry_multithread.enable_fire requires enable_tx");
   }
-  auto config_path = cli.get<std::string>(0);
-  auto debug = cli.get<bool>("debug");
-  auto detection_view = cli.get<bool>("detection-view");
-  auto view_camera = cli.get<std::string>("view-camera");
-  auto yaml = tools::load(config_path);
   // 两个哨兵入口共用配置弹速，避免跟踪与实际规划使用不同的弹道初速。
   const bool use_configured_aim_speed = yaml["aim_bullet_speed_mps"].IsDefined();
   const double configured_aim_speed = use_configured_aim_speed
@@ -193,7 +233,8 @@ int main(int argc, char * argv[])
   const auto & view_camera_config = io::camera_config_for_role(camera_configs, view_camera);
 
   if (!enable_tx) {
-    tools::logger()->warn("[Gimbal] Command output disabled; pass --enable-tx=1 to enable.");
+    tools::logger()->warn(
+      "[Gimbal] Command output disabled; set runtime.sentry_multithread.enable_tx in YAML.");
   }
 
   auto display_available =

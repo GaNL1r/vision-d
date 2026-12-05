@@ -9,17 +9,17 @@
 #include <list>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "armor.hpp"
+#include "detection_result.hpp"
 #include "endpoint_range_shadow.hpp"
 #include "distance_observation_quality.hpp"
 #include "solver.hpp"
 #include "target.hpp"
 #include "tasks/auto_aim/tracker_name_vote.hpp"
-#include "tasks/omniperception/perceptron.hpp"
-#include "tools/thread_safe_queue.hpp"
 
 namespace auto_aim
 {
@@ -170,6 +170,9 @@ class Tracker
 public:
   Tracker(const std::string & config_path, Solver & solver);
 
+    // 旧式入口在处理本帧观测前设置敌方板色；不修改滤波状态。
+    void set_enemy_color(Color color) noexcept { enemy_color_ = color; }
+
   // 仅在逐帧 JSONL 或 PlotJuggler 调试时计算额外的因子 NIS，不改变关联或滤波结果。
   void set_uvl_jsonl_diagnostics_enabled(bool enabled);
   const UVLFrameTrace & uvl_frame_trace() const;
@@ -216,8 +219,8 @@ public:
     std::chrono::steady_clock::time_point t, bool use_enemy_color = true,
     EndpointRangeShadowMap * endpoint_range_shadow = nullptr);
 
-  std::tuple<omniperception::DetectionResult, std::list<Target>> track(
-    const std::vector<omniperception::DetectionResult> & detection_queue, std::list<Armor> & armors,
+  std::tuple<DetectionResult, std::list<Target>> track(
+    const std::vector<DetectionResult> & detection_queue, std::list<Armor> & armors,
     std::chrono::steady_clock::time_point t, bool use_enemy_color = true);
 
 private:

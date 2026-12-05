@@ -2,15 +2,17 @@
 
 两个哨兵入口按 `SDK 返回时刻 - exposure_ms/2 + serial_send_to_image_microseconds` 计算云台姿态查询时刻：SDK 返回时刻近似曝光结束，曝光时长取 front 相机配置；串口偏移用于修正原始反馈姿态查询时刻，负值使查询时刻提前。回放 JSONL 的 `capture_steady_ns` 保留 SDK 返回时刻，`gimbal_pose_query_steady_ns` 记录实际查询时刻。这是软件时间对齐，不代表硬件曝光或下位机采样时间戳。
 
-启用 debug-jsonl 后，新增的 latency_*_ms 字段记录主机侧各阶段耗时，包括反馈等待、装甲检测、灯条检测、Tracker、Aimer、Planner、Shooter，以及命令生成和 TX 调用。latency_capture_to_process_start_ms 现在包含检测和有界队列等待；latency_capture_to_command_ready_ms 从相机适配器提供的帧时间戳计到命令决策完成；latency_capture_to_tx_return_ms 计到 gimbal.send() 返回，关闭 TX 时为 null。NUC 的海康时间戳在 SDK 返回图像后、主机开始颜色转换前生成，因此这些计时不包含传感器曝光和该时间戳之前的相机或驱动延迟；TX 调用返回也不表示下位机已执行指令。latency_loop_start_interval_ms 是相邻处理帧的主循环启动间隔，包含上一轮剩余工作与取下一帧的等待，首帧为 null。
+配置 `runtime.sentry_auto_aim_test.debug_jsonl_path` 后，新增的 latency_*_ms 字段记录主机侧各阶段耗时，包括反馈等待、装甲检测、灯条检测、Tracker、Aimer、Planner、Shooter，以及命令生成和 TX 调用。latency_capture_to_process_start_ms 现在包含检测和有界队列等待；latency_capture_to_command_ready_ms 从相机适配器提供的帧时间戳计到命令决策完成；latency_capture_to_tx_return_ms 计到 gimbal.send() 返回，关闭 TX 时为 null。NUC 的海康时间戳在 SDK 返回图像后、主机开始颜色转换前生成，因此这些计时不包含传感器曝光和该时间戳之前的相机或驱动延迟；TX 调用返回也不表示下位机已执行指令。latency_loop_start_interval_ms 是相邻处理帧的主循环启动间隔，包含上一轮剩余工作与取下一帧的等待，首帧为 null。
 
 `sentry_auto_aim_test` 的相机线程只采集图像并写入容量为 1 的最新帧队列，不等待推理；队列满时覆盖尚未开始推理的旧帧。1～3 个推理通道各自持有 YOLO 后处理、分类器和 OpenVINO `InferRequest`，可共享已编译模型。完成结果队列最多保留 3 帧。重排器同时记录已采集序号、待推理帧和正在推理的序号：缺失帧已被队列淘汰时立即跳过；仍在推理的缺口最多等待一帧名义间隔（1～25 ms），没有后续完成结果时以 200 ms 图像年龄为终点。迟到结果和图像时间不单调的结果不会进入 Tracker。Tracker/Aimer/Planner 仍在主线程串行运行，Tracker 在下一有效图像使用真实时间戳推进；过载跳帧不会被当成一次空检测。
 
+真机测试入口的资源与计算边界：`FrameCaptureWorker` 独占相机和推理线程；独立的 `sentry_auto_aim_pipeline` 静态库持有 Solver、Tracker、Aimer、两求解器 Planner 与 Shooter，并在主线程按 track → 最新 RX → plan → shoot 顺序运行。瞄准核心只接收检测结果及图像时间戳，不持有相机对象。`tools/gimbal_sweep_trajectory` 只计算扫动轨迹，`tasks/auto_aim/control/command_policy.hpp` 只计算前馈缩放和外层开火布尔门；`src/sentry_auto_aim/frame_telemetry` 只构造 JSON，`FrameTelemetrySink` 借用记录器与 Plotter 输出。入口仍独占 Gimbal、录像器和停止顺序，缺少有效反馈时直接复位 TX 轨迹并发送禁火保持命令。原始观测的同步回调在 Tracker 修改装甲板前执行，不能保存该回调跨帧使用。`io/gimbal/gimbal_types.hpp` 提供设备无关的 RX/TX 数据类型，`src/sentry_auto_aim/frame_policy.hpp` 让推理重排与控制共享同一图像年龄门。离线核心测试无需编译串口实现。
+
 JSONL 的 `pipeline_frame_status` 区分已完成推理的 `detected` 与 `no_detection`。`pipeline_capture_queue_drops` 和 `pipeline_result_queue_drops` 记录队列淘汰；`pipeline_known_drop_skips` 记录重排器立即跨过的已淘汰序号；`pipeline_reorder_skips` 记录有界等待后跳过的仍在排队或推理中的序号。`pipeline_late_result_drops` 和 `pipeline_timestamp_order_drops` 继续记录迟到与时间戳倒序。队列淘汰数与已知跳号数是同一批帧在不同阶段的计数，不应相加。`latency_inference_queue_wait_ms` 与 `latency_inference_result_wait_ms` 分开记录推理前排队和完成后等待。`latency_pipeline_backpressure_ms` 与 `pipeline_backpressure_events` 保留为兼容字段，当前始终为 0。
 
-`debug-jsonl` 使用容量 32 的后台写入队列；主处理线程移动样本入队，队列满时丢弃新日志行并累计 `jsonl_dropped_samples_before_summary`，不等待磁盘。写线程最多积累 32 行或等待 100 ms 后批量序列化、写入和刷新；退出阶段先排空队列再写汇总与 shutdown。`run_summary` 记录 JSON 构造、Plotter 调用、JSONL 入队、序列化、流写入和刷新耗时 P50/P95。
+`runtime.sentry_auto_aim_test.debug_jsonl_path` 使用容量 32 的后台写入队列；主处理线程移动样本入队，队列满时丢弃新日志行并累计 `jsonl_dropped_samples_before_summary`，不等待磁盘。写线程最多积累 32 行或等待 100 ms 后批量序列化、写入和刷新；退出阶段先排空队列再写汇总与 shutdown。`run_summary` 记录 JSON 构造、Plotter 调用、JSONL 入队、序列化、流写入和刷新耗时 P50/P95。
 
-`sentry.yaml` 与 `sentry_srm.yaml` 默认使用 `infer_workers: 2`、`infer_mode: throughput`；`sentry_auto_aim_test` 未指定命令行覆盖时读取 YAML。其他旧配置缺少这两个键时仍回退到 1/latency。多通道和 throughput 模式当前只支持 `yolo_name: yolov8`。显式性能对照仍使用 `--infer-workers` 和 `--infer-mode`：A 为 1/latency，B 为 2/latency，C 为 2/throughput，D 为 3/throughput。该入口从实时相机采图，A-D 需要重复相同目标动作、相机设置和日志条件，不能把同一 AVI 直接输入此程序作离线对照；先关注 `run_summary` 的 `capture_to_command_ready_p50_ms` / `p95_ms`、`effective_tracker_update_fps` 和队列丢帧数。启用 TX 时再看 `capture_to_tx_return_p50_ms` / `p95_ms`。图像时间戳是相机采集适配器写入的主机 `steady_clock` 时刻；HikRobot 路径在 SDK 返回图像缓冲后记录，当前没有硬件曝光时间戳，所以 `image_timestamp_accuracy_status` 会明确写为绝对准确度不可用。`feedback_bracket_p50_ms` / `p95_ms` 反映反馈插值样本间隔，不等于图像时间戳误差。
+`sentry.yaml` 与 `sentry_srm.yaml` 默认使用 `infer_workers: 2`、`infer_mode: throughput`；`sentry_auto_aim_test` 未指定命令行覆盖时读取 YAML。其他旧配置缺少这两个键时仍回退到 1/latency。多通道和 throughput 模式当前只支持 `yolo_name: yolov8`。显式性能对照仍使用 `--infer-workers` 和 `--infer-mode`：A 为 1/latency，B 为 2/latency，C 为 2/throughput，D 为 3/throughput。每次对照前将 `runtime.sentry_auto_aim_test.debug_jsonl_path` 改为独立文件名，避免覆盖。该入口从实时相机采图，A-D 需要重复相同目标动作、相机设置和日志条件，不能把同一 AVI 直接输入此程序作离线对照；先关注 `run_summary` 的 `capture_to_command_ready_p50_ms` / `p95_ms`、`effective_tracker_update_fps` 和队列丢帧数。启用 TX 时再看 `capture_to_tx_return_p50_ms` / `p95_ms`。图像时间戳是相机采集适配器写入的主机 `steady_clock` 时刻；HikRobot 路径在 SDK 返回图像缓冲后记录，当前没有硬件曝光时间戳，所以 `image_timestamp_accuracy_status` 会明确写为绝对准确度不可用。`feedback_bracket_p50_ms` / `p95_ms` 反映反馈插值样本间隔，不等于图像时间戳误差。
 
 云台协议只有角度、模式、颜色和弹速，没有下位机采样时间戳。串口接收按字节流组包；一次读取若解析出多帧，JSONL 的 `wire_trace_events` 保留所有有效帧及 `batch_index`、`batch_frames`，姿态缓存只取最后一帧，并以本次读取完成的主机 `steady_clock` 时间标记。`read_started_steady_ns` 和 `read_completed_steady_ns` 是主机读操作边界，不代表下位机采样时间。图像时间最多等待 30 ms 的后侧反馈；两侧反馈间隔不超过 100 ms 才做四元数插值。`feedback_bracket_ms`、`latency_feedback_wait_ms` 记录配对情况；无有效配对写 `skip_reason: no_fresh_feedback_bracket`。这里的图像时间是主机收到 SDK 图像缓冲后的时间，不代表曝光时刻。
 
@@ -22,8 +24,8 @@ JSONL 的 `pipeline_frame_status` 区分已完成推理的 `detected` 与 `no_de
    `sentry_srm.yaml` 的标准四板目标在同帧检测到两块板时，枚举首板 IPPE 分支和相邻板号，用两板像素 ESEKF 拟合后的有序四角 RMS 选择整车初值；最大单板 RMS 超过 50 px 的组合不采用。首次只有一块板仍按旧路径建轨；之后出现第二块同类板时最多重试四次双板建轨，失败则保留单板跟踪并记录警告。该配置还沿用同车 SRM 的 0.22 m 半径软先验和零半径差约束。联合 UVL 更新若令半径越过 0.05～0.5 m，会连同协方差一起回滚。
 3. Tracker 同时维护一个与主目标几何分离的候选整车。候选要求连续通过关联更新达到 `min_detect_count`；主目标进入 `temp_lost` 时，候选合格则接管。两车分离门限由 `candidate_target_separation_m` 配置。
 4. Aimer 根据 RX 实测弹速和二次阻力弹道选择物理装甲板并计算飞行时间。水平速度满足 `dv/dt=-k·v²`，竖直方向仍按重力自由落体；`ballistic_resistance` 的单位为 1/m，设为 0 时使用真空模型。
-5. 两个哨兵入口给 Aimer 和 Planner 同一份横向速度滤波后的目标，以及 Aimer 当前选中的物理板号。Planner 的 yaw MPC 从最新云台反馈角和差分低通估计的角速度建立初态，pitch MPC 从目标预测轨迹建立初态；两轴按目标预测生成参考；每列的角速度只用同一块板前后各 10 ms 的目标角中心差分。主 MPC 在规划后 20 ms 的输出保留为诊断，最终 yaw 由按真实帧间隔推进的 TX 轨迹产生。换板前根据 Planner 未来选板预览进入 TX MPC，换板时不把新板角度阶跃直接下发；Tracker 目标代次变化且帧间连续时沿用上一条发送角与速度。
-6. TX 预览窗口由 `planner_switch_preview_window_steps` 设置，单位为 10 ms/步，缺省 10 步；`sentry_srm.yaml` 使用 8 步。窗口内经连续两帧确认后开始预览；角加速度上限由 `planner_tx_max_yaw_acc_rad_s2` 独立控制，缺键默认 50 rad/s²，不受主 Planner 的 `max_yaw_acc` 放宽影响。有限但未收敛的候选仍可控制云台；开火还要求主求解收敛、当前板号一致、TX 已结束过渡、最终发送角与目标参考及最新反馈均对准，并通过 Shooter 与距离门限。新协议帧包含实际 TX yaw 的速度和加速度；协议编码器负责单位及 pitch 符号转换。
+5. 两个哨兵入口给 Aimer 和 Planner 同一份横向速度滤波后的目标，以及 Aimer 当前选中的物理板号。旧三求解器入口的主 yaw MPC 从最新云台反馈角和差分低通估计的角速度建立初态；`sentry_auto_aim_test` 固定使用 `tx_pitch_only`，不创建主 yaw 求解器。Pitch MPC 从目标预测轨迹建立初态；参考角速度只用同一块板前后各 10 ms 的目标角中心差分。最终 yaw 由按真实帧间隔推进的 TX 轨迹产生。换板前根据 Planner 未来选板预览进入 TX MPC，换板时不把新板角度阶跃直接下发；Tracker 目标代次变化且帧间连续时沿用上一条发送角与速度。
+6. TX 预览窗口由 `planner_switch_preview_window_steps` 设置，单位为 10 ms/步，缺省 10 步；`sentry_srm.yaml` 使用 8 步。窗口内经连续两帧确认后开始预览；角加速度上限由 `planner_tx_max_yaw_acc_rad_s2` 独立控制，缺键默认 50 rad/s²，不受主 Planner 的 `max_yaw_acc` 放宽影响。有限但未收敛的候选仍可控制云台；`sentry_auto_aim_test` 的开火门要求 Pitch 求解成功、实际 TX 执行路径有效、当前板号一致、TX 已结束过渡、最终发送角与目标参考及最新反馈均对准，并通过 Shooter 与距离门限。新协议帧包含实际 TX yaw 的速度和加速度；协议编码器负责单位及 pitch 符号转换。
 
 JSONL 记录 `planner_tx_prepare_steady_ns` 作为 TX 准备时刻；旧日志缺此字段时，回放用 `planner_start_steady_ns + latency_planner_ms` 近似。A/B/C/D 离线对照前先核对原策略回放与日志的 TX 角、阶段和开火门。
 
@@ -33,7 +35,7 @@ JSONL 的 `planner_yaw_deg`、`planner_yaw_vel_rad_s`、`planner_yaw_acc_rad_s2`
 
 Planner 的开火参考误差按最终 TX yaw 与当前板目标角计算，门限是 `fire_thresh`；反馈对准误差由目标弹道角和最新 RX 角计算，门限是 `planner_fire_alignment_thresh_rad`。换板预览及追赶阶段禁火。实车需要先禁火比较 `planner_target_yaw_deg`、`planner_tx_yaw_deg`、`cmd_yaw_deg` 与 RX，并检查 TX 阶段和求解残差；离线回放仅能检验历史输入下的反事实输出，不能替代新控制器闭环验证。
 
-两个哨兵入口默认不发送指令。`--enable-tx=1` 开启云台指令发送；`--enable-fire=1` 开启火控请求，且必须同时启用 TX。串口仍打开以接收反馈。这两个入口由命令行控制火控，其他旧入口仍使用 YAML 的 `auto_fire`。`sentry.yaml` 保留原机器人标定；`sentry_srm.yaml` 使用本次提供的 1440×1080 内参与手眼标定，以及 17 ms 云台响应延迟估计。实际入口使用 yaw 反馈初态、pitch 目标初态、Aimer 板号和未来预览的 Planner 重载；反馈 pitch 仍用于开火对准；`Planner::plan(Target, bullet_speed)` 仍保留供原版路径对比。当前 V/A 协议发送 38 字节小端帧，包含绝对 yaw/pitch、目标角速度、目标角加速度与开火位；pitch 及其 V/A 在串口边界取反。失去控制目标时仍发送完整帧并将数值字段清零。TX 事件只表示本机完整写入串口，不代表下位机执行或确认。
+运行开关集中在 YAML 的 `runtime.sentry_auto_aim_test` 与 `runtime.sentry_multithread`，两个入口互不影响。`enable_tx` 控制云台指令发送，`enable_fire` 控制火控请求并要求同时启用 TX；串口仍打开以接收反馈。其他旧入口继续使用 YAML 的 `auto_fire`。`sentry.yaml` 保留原机器人标定；`sentry_srm.yaml` 使用本次提供的 1440×1080 内参与手眼标定，以及 17 ms 云台响应延迟估计。实际入口使用 yaw 反馈初态、pitch 目标初态、Aimer 板号和未来预览的 Planner 重载；反馈 pitch 仍用于开火对准；`Planner::plan(Target, bullet_speed)` 仍保留供原版路径对比。当前 V/A 协议发送 38 字节小端帧，包含绝对 yaw/pitch、目标角速度、目标角加速度与开火位；pitch 及其 V/A 在串口边界取反。失去控制目标时仍发送完整帧并将数值字段清零。TX 事件只表示本机完整写入串口，不代表下位机执行或确认。
 
 `sentry_srm.yaml` 另设 `aim_bullet_speed_mps: 22.0`，在下位机弹速反馈异常期间让两个入口的 Aimer 和 Planner 始终使用该固定值；未配置此键的 `sentry.yaml` 继续使用串口反馈。测试入口 JSONL 的 `bullet_speed_mps`、`bullet_speed_valid` 保留原始反馈及其有效性，`aim_bullet_speed_mps`、`aim_bullet_speed_valid`、`aim_bullet_speed_from_config` 记录实际用于弹道的速度、有效性和来源；生产入口的 UDP 曲线也同时保留原始 `bullet_speed` 和使用的 `aim_bullet_speed_mps`。固定值只代替弹道计算输入，不改变 TX 和火控命令行开关。
 
@@ -215,39 +217,37 @@ GIMBAL_PLANT 以首个有效帧的 RX yaw/pitch 初始化二轴 Plant，之后�
 
 ```bash
 cmake -S . -B build -DSRM_VISION_ENABLE_ROS2=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target sentry_multithread sentry_auto_aim_test auto_aim_model_test feedback_buffer_test gimbal_protocol_test planner_tx_gate_test -j4
-ctest --test-dir build -R 'auto_aim_model_test|feedback_buffer_test|gimbal_protocol_test|planner_tx_gate_test' --output-on-failure
-./build/sentry_auto_aim_test --debug-udp=1 --debug-jsonl=logs/sentry_auto_aim.jsonl configs/sentry.yaml
-./build/sentry_auto_aim_test --enable-tx=1 configs/sentry.yaml
-./build/sentry_auto_aim_test --enable-tx=1 --enable-fire=1 configs/sentry_srm.yaml
-./build/sentry_multithread --enable-tx=1 --enable-fire=1 configs/sentry_srm.yaml
+cmake --build build --target sentry_multithread sentry_auto_aim_test auto_aim_model_test feedback_buffer_test gimbal_protocol_test planner_tx_gate_test sentry_auto_aim_pipeline_test -j4
+ctest --test-dir build -R 'auto_aim_model_test|feedback_buffer_test|gimbal_protocol_test|planner_tx_gate_test|sentry_auto_aim_pipeline_test' --output-on-failure
+./build/sentry_auto_aim_test configs/sentry.yaml
+./build/sentry_auto_aim_test configs/sentry_srm.yaml
+./build/sentry_multithread configs/sentry_srm.yaml
 ```
 
 推理性能 A/B/C/D 使用相同输入条件分别运行：
 
 ```bash
-./build/sentry_auto_aim_test --infer-workers=1 --infer-mode=latency --debug-jsonl=logs/perf_A.jsonl configs/sentry.yaml
-./build/sentry_auto_aim_test --infer-workers=2 --infer-mode=latency --debug-jsonl=logs/perf_B.jsonl configs/sentry.yaml
-./build/sentry_auto_aim_test --infer-workers=2 --infer-mode=throughput --debug-jsonl=logs/perf_C.jsonl configs/sentry.yaml
-./build/sentry_auto_aim_test --infer-workers=3 --infer-mode=throughput --debug-jsonl=logs/perf_D.jsonl configs/sentry.yaml
+./build/sentry_auto_aim_test --infer-workers=1 --infer-mode=latency configs/sentry.yaml
+./build/sentry_auto_aim_test --infer-workers=2 --infer-mode=latency configs/sentry.yaml
+./build/sentry_auto_aim_test --infer-workers=2 --infer-mode=throughput configs/sentry.yaml
+./build/sentry_auto_aim_test --infer-workers=3 --infer-mode=throughput configs/sentry.yaml
 ```
 
 各次运行结束时 JSONL 写入 `run_summary`，汇总端到命令就绪和端到 TX 返回的 P50/P95、Tracker 更新帧率、反馈插值间隔和各类丢帧。单路 latency 模式可用于其他 YOLO 后端；多路和 throughput 目前只为 YOLOv8 实现。
 
-`sentry_auto_aim_test` 可用 `--record-video=<path>.avi` 异步录制主相机原始帧，并且必须同时启用 `--debug-jsonl=<path>.jsonl`。JSONL 的 `video_frame_index` 是该图像在 AVI 中的零起始帧号；`video_record_status` 为 `queued`、`queue_full`、`writer_failed` 或 `disabled`。录像队列上限为 8 帧，满时仅丢录像副本、不阻塞 Tracker/Aimer，丢弃帧的 JSONL 索引为空。`shutdown` 记录排队、写入、录像队列丢帧数量和写入错误。AVI 使用 MJPG 和 30 FPS 作为普通播放器的播放参数；离线回放必须按 JSONL 的 `frame`、`capture_steady_ns` 和 `video_frame_index` 对齐，不能用 AVI 标称帧率代替采集时间。JSONL 已包含配置快照、匹配云台姿态及反馈时间、检测端点、Tracker/Aimer 状态和诊断字段，因此不需要另存旧格式的姿态 TXT。
+`sentry_auto_aim_test` 通过 `runtime.sentry_auto_aim_test.record_video_path` 异步录制主相机原始帧，并且必须同时配置 `debug_jsonl_path`。JSONL 的 `video_frame_index` 是该图像在 AVI 中的零起始帧号；`video_record_status` 为 `queued`、`queue_full`、`writer_failed` 或 `disabled`。录像队列上限为 8 帧，满时仅丢录像副本、不阻塞 Tracker/Aimer，丢弃帧的 JSONL 索引为空。`shutdown` 记录排队、写入、录像队列丢帧数量和写入错误。AVI 使用 MJPG 和 30 FPS 作为普通播放器的播放参数；离线回放必须按 JSONL 的 `frame`、`capture_steady_ns` 和 `video_frame_index` 对齐，不能用 AVI 标称帧率代替采集时间。JSONL 已包含配置快照、匹配云台姿态及反馈时间、检测端点、Tracker/Aimer 状态和诊断字段，因此不需要另存旧格式的姿态 TXT。
 
 ```bash
-./build/sentry_auto_aim_test \
-  --debug-jsonl=logs/replay.jsonl \
-  --record-video=logs/replay.avi \
-  configs/sentry_srm.yaml
+# 在 configs/sentry_srm.yaml 中设置 runtime.sentry_auto_aim_test.debug_jsonl_path
+# 和 runtime.sentry_auto_aim_test.record_video_path 后启动：
+./build/sentry_auto_aim_test configs/sentry_srm.yaml
 ```
 
-`--show=1` 可显示检测与预测装甲板，需要图形界面。`--debug-udp` 向 Plotter 的 UDP 9870 端口发送逐帧标量曲线，包括 Tracker、UVL、Aimer、Planner 和延迟诊断；布尔值转为 0/1，数组、字符串和 steady_clock 纳秒时间仍只写入 JSONL。`frame_skipped=1` 标记因姿态反馈无效而跳过的帧，`skip_reason_code` 为 0（正常帧）、1（无有效反馈配对）或 2（处理开始时图像已过期）。JSONL 路径由操作者指定，日志不应提交到仓库。
+`runtime.sentry_auto_aim_test.show: true` 可显示检测与预测装甲板，需要图形界面。`runtime.sentry_auto_aim_test.debug_udp: true` 向 Plotter 的 UDP 9870 端口发送逐帧标量曲线，包括 Tracker、UVL、Aimer、Planner 和延迟诊断；布尔值转为 0/1，数组、字符串和 steady_clock 纳秒时间仍只写入 JSONL。`frame_skipped=1` 标记因姿态反馈无效而跳过的帧，`skip_reason_code` 为 0（正常帧）、1（无有效反馈配对）或 2（处理开始时图像已过期）。JSONL 路径由操作者指定，日志不应提交到仓库。
 
-`--show=1` 直接显示相机原始方向；绿色预测框使用与 UVL 关联相同的完整 SO(3) 装甲板姿态重投影。Tiny 数字分类器直接使用裁出的装甲图案，并按 `classifier_gamma` 执行 Gamma LUT；`sentry_srm.yaml` 的 Gamma 为 `0.5`，分类置信度阈值为 `0.7`。
+`runtime.sentry_auto_aim_test.show: true` 直接显示相机原始方向；绿色预测框使用与 UVL 关联相同的完整 SO(3) 装甲板姿态重投影。Tiny 数字分类器直接使用裁出的装甲图案，并按 `classifier_gamma` 执行 Gamma LUT；`sentry_srm.yaml` 的 Gamma 为 `0.5`，分类置信度阈值为 `0.7`。
 
-JSONL 首行 `run_config` 保存本次 YAML 和命令行 `enable_tx`、`enable_fire`；`frame` 行包括 `capture_steady_ns`、`log_steady_ns`、Tracker 状态和代次、Aimer 选板、Planner 参考/MPC/TX 角、求解状态及残差、各开火门限、`tx_command_sent`、`tx_command_fire_flag` 和 `wire_trace_events`；结束行 `shutdown` 保存最终禁火 TX 事件。`wire_trace_events.kind` 为 `tx_target` 或 `rx_feedback`，时间均为主机 `steady_clock` 纳秒。事件队列最多 4096 条，丢弃数记录在 `wire_events_dropped`。
+JSONL 首行 `run_config` 保存本次 YAML 和 `runtime.sentry_auto_aim_test.enable_tx`、`enable_fire`；`frame` 行包括 `capture_steady_ns`、`log_steady_ns`、Tracker 状态和代次、Aimer 选板、Planner 参考/MPC/TX 角、求解状态及残差、各开火门限、`tx_command_sent`、`tx_command_fire_flag` 和 `wire_trace_events`；结束行 `shutdown` 保存最终禁火 TX 事件。`wire_trace_events.kind` 为 `tx_target` 或 `rx_feedback`，时间均为主机 `steady_clock` 纳秒。事件队列最多 4096 条，丢弃数记录在 `wire_events_dropped`。
 
 跨板分析应比较 `planner_target_yaw_deg`、`planner_yaw_deg`、`planner_tx_yaw_deg` 和实际下发的 `cmd_yaw_deg`，并结合 `aim_armor_id`、`planner_preview_switch_step`、`planner_tx_phase`、RX 反馈和 `wire_trace_events` 检查换板时序。未来板预览及逐 10 ms 的板号、角度、速度序列只在有效的 Planner 调用后生成。每块板被选中期间连续 `tx_fire=1` 且实际 TX 成功的帧构成开火请求窗口，换板、禁火或长时间断帧即结束窗口。当前协议的 RX 发射状态只有弹速，没有累计发弹数，因而 `actual_shot_count` 为 null；`tx_fire` 只代表请求，不能当作实际发弹。需要下位机或裁判系统新增实际计数反馈后才能评估真实弹频。
 
@@ -255,7 +255,7 @@ JSONL 首行 `run_config` 保存本次 YAML 和命令行 `enable_tx`、`enable_f
 
 `sentry_multithread` 使用独立周期 TX 线程：视觉帧以约 150 Hz 更新单槽最新命令，发送线程按 `gimbal_command_tx_hz`（配置为 1000 Hz）重复发送该命令，不会排队补发旧视觉帧。PlotJuggler 的 `tx_host_write_rate_hz`、`tx_host_control_write_rate_hz`、`tx_host_write_interval_ms`、`tx_last_*` 是主机串口写调用成功统计；`vision_command_update_rate_hz` 与 `tx_command_age_ms` 分别表示视觉命令更新频率及当前命令年龄，`tx_write_failures_total` 是累计写失败数。超过 `gimbal_command_timeout_ms` 未收到新视觉命令时，周期线程继续保留角度并清除开火位。主机 1 kHz 定时发送不等于下位机 1 kHz 收包：38 字节协议包若经过真实 115200 bit/s、8N1 UART，线速上限约 303 包/秒；USB CDC 适配器的波特率语义及实际接收能力需在下位机侧实测确认。
 
-开启 `--debug-jsonl` 后，`detected_armor_count` 和 `detected_lightbar_count` 分别记录 Tracker 过滤前的整板和独立灯条检测数；原有 `detection_count` 是 Tracker 过滤后的整板数。`uvl_eligible_lightbar_count` 是去重前符合目标颜色的独立灯条数；`uvl_duplicate_lightbar_count` 是因与整板灯条像素重叠而剔除的数量。`observation_type` 按本帧提交的 UVL 因子标记为 `none`、`full_armor`、`single_lightbar` 或 `mixed`，不代表更新一定成功。`uvl_full_armor_factor_count` 按灯条计数，一块完整装甲板产生两个因子；`uvl_independent_factor_count` 是额外关联且未与整板灯条重复的独立灯条数。
+配置 `runtime.sentry_auto_aim_test.debug_jsonl_path` 后，`detected_armor_count` 和 `detected_lightbar_count` 分别记录 Tracker 过滤前的整板和独立灯条检测数；原有 `detection_count` 是 Tracker 过滤后的整板数。`uvl_eligible_lightbar_count` 是去重前符合目标颜色的独立灯条数；`uvl_duplicate_lightbar_count` 是因与整板灯条像素重叠而剔除的数量。`observation_type` 按本帧提交的 UVL 因子标记为 `none`、`full_armor`、`single_lightbar` 或 `mixed`，不代表更新一定成功。`uvl_full_armor_factor_count` 按灯条计数，一块完整装甲板产生两个因子；`uvl_independent_factor_count` 是额外关联且未与整板灯条重复的独立灯条数。
 
 `uvl_factor_trace` 逐因子记录来源、模型板号、左右侧、`residual_uvl=[角度(rad),中心u(px),中心v(px),长度(px)]` 和 `nis_prior`。残差与 NIS 使用更新前预测状态、该灯条原始 R 计算；诊断失败时两字段为 `null`。`tracker_x_pred_before_update` 是本帧预测后、观测更新前的 13 维状态，`tracker_x_after_update` 是本帧更新后的状态；没有已初始化目标时两者为 `null`。`uvl_trace_generation` 标明这份更新所属的目标代次，候选目标接管时可能与帧末 `tracker_generation` 不同。`uvl_update_attempted`、`uvl_update_accepted`、`update_reject_reason` 区分无关联、更新失败和成功更新。逐因子 NIS 只用于诊断，当前不会拒绝观测；灯条数量的逐帧变化也只能说明检测断续，不能单凭它证明二值化阈值是原因。
 
@@ -267,22 +267,19 @@ Plotter 使用 `planner_target_yaw_deg`、`planner_yaw_deg`、`planner_tx_yaw_de
 
 `sentry_auto_aim_test` 固定使用 `tx_pitch_only`，只创建 TX Yaw 与 Pitch 两个求解器；不接受 `--planner-mode`。开火门按实际 TX Yaw 执行路径与 Pitch 求解结果判定：正常 `direct_tracking` 可用；TX MPC 路径要求本帧收敛且输出有限；初始化、未收敛和回退路径拒绝开火。门控继续检查最终 TX/Pitch 参考误差、反馈对准、当前板号、tracking 阶段、突刺抑制，并保留 Shooter、距离、帧新鲜度及扫动模式的外层限制，不再依赖未发送的主 Yaw MPC 收敛标志。
 
-启动仍要求 `--enable-tx=1` 和 `--debug-jsonl`；需要开火时使用 `--enable-fire=1`。Planner 前馈缩放位于 YAML，Yaw/Pitch 的速度和加速度分别配置；缺省比例为 1.0，范围为 [0, 1]。当前 `configs/sentry_srm.yaml` 的速度比例为 1.0、两轴加速度比例为 0.2。JSONL 的 `cmd_*_unscaled` 字段记录缩放前值，`cmd_*` 字段记录实际发送值。
+启动参数读取 `runtime.sentry_auto_aim_test`；默认禁用 TX 和火控，启用 TX 时配置 `enable_tx: true`，需要开火时再配置 `enable_fire: true`。JSONL 与 AVI 路径也在该段配置。Planner 前馈缩放位于 YAML，Yaw/Pitch 的速度和加速度分别配置；缺省比例为 1.0，范围为 [0, 1]。当前 `configs/sentry_srm.yaml` 的速度比例为 1.0、两轴加速度比例为 0.2。JSONL 的 `cmd_*_unscaled` 字段记录缩放前值，`cmd_*` 字段记录实际发送值。
 
 两求解器运行命令：
 
 ```bash
-./build/sentry_auto_aim_test \
-  --enable-tx=1 --enable-fire=1 \
-  --debug-jsonl=logs/sentry_auto_aim_tx_pitch_only.jsonl \
-  configs/sentry_srm.yaml
+./build/sentry_auto_aim_test configs/sentry_srm.yaml
 ```
 
 启动时会校验实际求解器分配；JSONL 首行记录模式、求解器布局和前馈缩放，每帧记录 Pitch/TX 开火门分项、实际 TX 前馈以及 `tx_command_fire_flag` 和串口 wire trace。主 Yaw 缺席时，目标参考入口继续提供控制；旧式 `plan(Target, bullet_speed)` 和居中诊断入口拒绝运行。
 
 ### 禁火云台扫动诊断
 
-sentry_auto_aim_test 的 --gimbal-sweep=1 以启动时 RX 姿态为中心，让 yaw、pitch 按带四分之一周期相位差的小幅正弦轨迹扫动，并发送解析得到的角度、角速度和角加速度。RX pitch 在建立扫动中心时转换为视觉符号。默认振幅为 yaw 2°、pitch 1°，上限分别为 3°、2°；周期默认 8 s，允许 4～12 s；正弦段时长默认 32 s，至少两个周期且不超过 120 s。正弦段结束后，测试将 yaw 目标相对轨迹终点阶跃 5°，保持 2 s，阶跃段速度和加速度前馈为零。该模式必须同时指定 --enable-tx=1、--enable-fire=0、--debug-jsonl 和 --record-video，启动前检查云台处于 AUTO_AIM，并要求操作者输入 SWEEP。请先确认云台行程两侧有余量且扫动范围内无人或障碍物。
+`runtime.sentry_auto_aim_test.gimbal_sweep.enabled: true` 以启动时 RX 姿态为中心，让 yaw、pitch 按带四分之一周期相位差的小幅正弦轨迹扫动，并发送解析得到的角度、角速度和角加速度。RX pitch 在建立扫动中心时转换为视觉符号。默认振幅为 yaw 2°、pitch 1°，上限分别为 3°、2°；周期默认 8 s，允许 4～12 s；正弦段时长默认 32 s，至少两个周期且不超过 120 s。正弦段结束后，测试将 yaw 目标相对轨迹终点阶跃 5°，保持 2 s，阶跃段速度和加速度前馈为零。该模式要求 `enable_tx: true`、`enable_fire: false`，并配置 JSONL 与 AVI 路径，启动前检查云台处于 AUTO_AIM，并要求操作者输入 SWEEP。请先确认云台行程两侧有余量且扫动范围内无人或障碍物。
 
 反馈配对丢失、图像过期、云台模式离开 AUTO_AIM 或正弦段加阶跃保持段结束时，程序发禁控禁火命令并停止扫动。退出和异常清理也会撤销控制。JSONL 的 gimbal_sweep_phase 区分 slow_sine 与 yaw_step_hold，gimbal_sweep_* 字段记录扫动参数、中心、经过时间和停止原因；cmd_*_vel_deg_s / cmd_*_acc_deg_s2 记录实际发送的轨迹导数，视频可按 video_frame_index 与同帧观测、反馈及创新量对齐。
 
