@@ -143,7 +143,7 @@ q_wpr: 0.01 # rad²/s，roll/pitch 随机游走
 r_sigma_angle: 0.1 # rad
 r_sigma_px_by_length_ratio: 0.2
 r_sigma_length_by_length_ratio: 0.3
-single_lightbar_update_enabled: false
+single_lightbar_update_enabled: true
 uvl_independent_factor_nis_gate: 13.28 # 四维 UVL 因子卡方 99% 门限；仅门控独立灯条
 single_lightbar_length_ratio_gate: 0.2 # 相对预测灯条长度的误差比例
 single_lightbar_angle_gate_rad: 0.2 # rad
@@ -175,7 +175,6 @@ ballistic_resistance: 0.092 # 1/m，水平二次阻力 dv/dt=-k·v²；0 退回�
 ballistic_gravity: 9.7833 # m/s²
 aim_bullet_speed_mps: 22.0 # m/s；当前下位机弹速反馈异常，瞄准与规划暂用配置值
 fire_thresh: 0.003 # rad，规划参考误差与 TX 偏差上限
-planner_fire_alignment_thresh_rad: 0.005 # rad，当前弹道目标与云台反馈的合成角误差上限
 planner_tx_follow_rate_deg_s: 35 # 普通跟踪阶段异常恢复限速；切板 MPC 不限制角速度
 planner_switch_preview_tx_enabled: true # 两帧确认后由 TX MPC 跟踪 Planner 统一时间轴预览；按当前板 TX 偏差门控开火
 # TX 前馈缩放只影响最终发送量；每轴、每类独立配置，单位为比例，范围 [0, 1]。
@@ -229,10 +228,10 @@ t_camera2gimbal: [0.14692931157414649, 0.001445401520737963, 0.054916484695655]
 # 入口运行参数集中管理；测试入口和多线程入口分开配置，避免 TX 开关相互影响。
 runtime:
   sentry_auto_aim_test:
-    enable_tx: false
-    enable_fire: false
+    enable_tx: true
+    enable_fire: true
     show: false
-    debug_udp: false
+    debug_udp: true
     debug_jsonl_path: logs/sentry_auto_aim_srm.jsonl
     record_video_path: ""
     gimbal_sweep:

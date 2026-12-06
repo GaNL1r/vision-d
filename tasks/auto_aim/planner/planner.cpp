@@ -540,16 +540,10 @@ Planner::Planner(
   }
   planner_switch_settle_tolerance_rad_ =
     planner_switch_settle_tolerance_deg * 3.14159265358979323846 / 180.0;
-  // 反馈对准、参考跟踪和 TX 偏差承担不同职责；旧配置仍共用原门限。
-  fire_alignment_thresh_rad_ =
-    yaml["planner_fire_alignment_thresh_rad"].IsDefined()
-      ? yaml["planner_fire_alignment_thresh_rad"].as<double>() : fire_thresh_;
   const double tx_follow_rate_deg_s =
     yaml["planner_tx_follow_rate_deg_s"].IsDefined()
       ? yaml["planner_tx_follow_rate_deg_s"].as<double>() : 0.0;
   if (!std::isfinite(fire_thresh_) || fire_thresh_ <= 0.0 || fire_thresh_ > 0.01 ||
-      !std::isfinite(fire_alignment_thresh_rad_) || fire_alignment_thresh_rad_ <= 0.0 ||
-      fire_alignment_thresh_rad_ > 0.01 ||
       !std::isfinite(tx_follow_rate_deg_s) || tx_follow_rate_deg_s < 0.0 ||
       tx_follow_rate_deg_s > 100.0) {
     throw std::invalid_argument("invalid Planner fire/TX limits");
@@ -1632,17 +1626,14 @@ void Planner::prepare_control_yaw(
         std::isfinite(plan.tx_to_raw_error_rad) &&
         plan.tx_to_raw_error_rad < fire_thresh_;
 
-    // 开火资格绑定实际 TX Yaw 执行路径和 Pitch 求解结果，不依赖未发送的主 Yaw MPC。
+    // 开火资格绑定实际 TX Yaw 执行路径和 Pitch 求解结果；RX 对准误差只保留为诊断数据。
     plan.fire = plan.control && plan.fire_pitch_output_valid &&
         target_reference_valid && tx_output_finite &&
         plan.fire_tx_execution_valid && plan.fire_tx_reference_clear &&
-        plan.feedback_alignment_valid &&
         plan.planner_target_armor_id == armor_id &&
         plan.tx_timeline_phase == 0 &&
         std::isfinite(plan.fire_reference_error_rad) &&
-        std::isfinite(plan.fire_alignment_error_rad) &&
-        plan.fire_reference_error_rad < fire_thresh_ &&
-        plan.fire_alignment_error_rad < fire_alignment_thresh_rad_;
+        plan.fire_reference_error_rad < fire_thresh_;
 }
 
 Plan Planner::plan(Target target, double bullet_speed)
@@ -2334,8 +2325,7 @@ Plan Planner::plan(
     plan.solver_converged = !skip_main_yaw && yaw_status == 0 && pitch_status == 0;
     // 与原版运行入口一致：有限的未收敛解仍可控云台，开火必须收敛。
     plan.control = plan.diagnostic_valid;
-    // 当前参考与反馈都要对准；参考轨迹从当前时刻起算，规划误差也应检查
-    // 近未来而非旧居中轨迹的第 52 步。参考与反馈各用对应门限，单位 rad。
+    // 此兼容入口只用规划参考误差作为角度开火门；反馈对准误差继续记录用于诊断。
     constexpr int fire_check_offset = 2;
     constexpr int fire_check_step = next_step + fire_check_offset;
     plan.fire_reference_error_rad = skip_main_yaw ? not_available : std::hypot(
@@ -2345,9 +2335,7 @@ Plan Planner::plan(
     plan.fire_alignment_error_rad = std::hypot(
       plan.feedback_yaw_error_rad, plan.feedback_pitch_error_rad);
     plan.fire = plan.control && plan.solver_converged &&
-                std::isfinite(plan.fire_alignment_error_rad) &&
                 std::isfinite(plan.fire_reference_error_rad) &&
-                plan.fire_alignment_error_rad < fire_alignment_thresh_rad_ &&
                 plan.fire_reference_error_rad < fire_thresh_;
     return plan;
   } catch (const std::exception & e) {

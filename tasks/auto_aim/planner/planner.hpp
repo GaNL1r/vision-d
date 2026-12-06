@@ -664,7 +664,6 @@ private:
   double yaw_offset_;
   double pitch_offset_;
   double fire_thresh_;
-  double fire_alignment_thresh_rad_ = 0.0;  // 当前弹道目标与云台反馈的合成角门限，单位 rad。
   double tx_follow_rate_rad_s_ = 0.0;  // 普通跟踪阶段旧异常恢复逻辑的速率参数；切板 MPC 不使用。
   double tx_mpc_rho_ = 1.0;  // TX MPC 的 ADMM 惩罚参数，须与全局 Planner solver 分开调试。
   bool switch_preview_tx_enabled_ = false;  // 显式启用基于 Planner 预览的 TX MPC。
