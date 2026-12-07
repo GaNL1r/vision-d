@@ -52,6 +52,17 @@ struct ArmorMatch
   bool valid = false;
 };
 
+// 单块模型板的帧内关联先验缓存；同一帧多检测共享 H*P*H^T，避免重复求雅可比。
+struct ArmorMatchPrior
+{
+  int id = -1;
+  Eigen::Vector4d xyza = Eigen::Vector4d::Zero();
+  Eigen::Vector3d ypd = Eigen::Vector3d::Zero();
+  Eigen::Matrix<double, 6, 1> expected_measurement = Eigen::Matrix<double, 6, 1>::Zero();
+  Eigen::Matrix<double, 6, 6> innovation_prior_covariance = Eigen::Matrix<double, 6, 6>::Zero();
+  bool valid = false;
+};
+
 // 单次 EKF 观测更新的离线诊断；提交中心与尝试中心分开，能识别后验回滚。
 struct TargetUpdateTrace
 {
@@ -101,12 +112,18 @@ public:
 
   void predict(std::chrono::steady_clock::time_point t);
   void predict(double dt);
+  // 仅推进状态均值，跳过协方差传播与过程噪声构造；供 Planner/Aimer 只读轨迹推演使用。
+  void predict_state_only(std::chrono::steady_clock::time_point t);
+  void predict_state_only(double dt);
   // 返回世界坐标系 [yaw,pitch,roll]（rad）；SO(3) 状态分量本身不是欧拉角。
   Eigen::Vector3d center_ypr() const;
 
   // 在当前 EKF 预测状态下寻找最匹配的车辆装甲板 ID。
   // 使用创新协方差归一化残差，只做关联，不修改滤波状态。
   std::vector<ArmorMatch> match_armors(const Armor & armor) const;
+  // 预计算指定模型板在当前先验下的预测观测量与 H*P*H^T，供同帧多个检测复用。
+  ArmorMatchPrior prepare_armor_match_prior(int id) const;
+  ArmorMatch match_armor_with_prior(const Armor & armor, const ArmorMatchPrior & prior) const;
   // 兼容单匹配调用，返回马氏距离最小的模型。
   ArmorMatch match_armor(const Armor & armor) const;
 
@@ -173,11 +190,15 @@ public:
   void set_measurement_armor_tilt_variance(double variance);
 
   Eigen::VectorXd ekf_x() const;
+  double planar_q_scale() const { return planar_q_scale_; }
   // 仅生成瞄准与规划使用的速度副本；不修改 Tracker 后验状态或协方差。
   // vx/vy 单位为 m/s，必须为有限值。
   Target with_prediction_planar_velocity(double vx, double vy) const;
   const tools::ExtendedKalmanFilter & ekf() const;
+  int armor_num() const noexcept { return armor_num_; }
   std::vector<Eigen::Vector4d> armor_xyza_list() const;
+  // 返回当前预测状态下指定板号的 [x, y, z, yaw]；非法板号抛出异常。
+  Eigen::Vector4d armor_xyza(int id) const;
   // 返回当前预测状态下指定板号的完整世界姿态；非法板号抛出异常。
   Eigen::Matrix3d armor_rotation_matrix(int id) const;
 
@@ -226,6 +247,12 @@ private:
   double uvl_sigma_angle_ = 0.1;
   double uvl_sigma_px_by_length_ratio_ = 0.2;
   double uvl_sigma_length_by_length_ratio_ = 0.3;
+  // 持续机动检测状态：仅在多帧同向标准化残差 (u, v, length, width) 或平滑先验 NIS 持续超限时
+  // 才抬高水平过程噪声，避免静止/匀速小陀螺上因单帧检测抖动误触发导致 plan_target_yaw 不平滑。
+  Eigen::Vector4d uvl_innovation_bias_ema_ = Eigen::Vector4d::Zero();
+  double uvl_normalized_nis_ema_ = 0.0;
+  double last_positive_predict_dt_s_ = 0.011;
+  double planar_q_scale_ = 1.0;
 
   bool update_ypda(
     const Armor & armor, int id,

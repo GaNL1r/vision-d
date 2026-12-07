@@ -42,7 +42,7 @@ void FrameTelemetrySink::emit(
                 curves[it.key()] = it.value();
             }
         }
-        plotter_->plot(curves);
+        plotter_->plot(std::move(curves));
         plotter_call_duration_ms_.push_back(elapsed_ms(plotter_started_at));
     }
 

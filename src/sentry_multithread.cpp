@@ -30,6 +30,7 @@
 #include "tasks/auto_aim/yolo.hpp"
 #include "tasks/omniperception/decider.hpp"
 #include "tasks/omniperception/perceptron.hpp"
+#include "tools/async_debug_display.hpp"
 #include "tools/exiter.hpp"
 #include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
@@ -254,6 +255,11 @@ int main(int argc, char * argv[])
   }
   if (show_detection_window) {
     tools::logger()->info("[Detection] Showing raw detection view for '{}'.", view_camera);
+  }
+  std::unique_ptr<tools::AsyncDebugDisplay> debug_display;
+  if (show_debug_window || show_detection_window) {
+    // 所有实时预览窗口统一交由独占异步显示线程渲染与刷新，避免主控循环被 imshow/waitKey 阻塞。
+    debug_display = std::make_unique<tools::AsyncDebugDisplay>(33ms);
   }
 
 #ifdef SRM_VISION_WITH_ROS2
@@ -552,25 +558,6 @@ int main(int argc, char * argv[])
 #endif
 
     if (debug) {
-      auto debug_img = img.clone();
-      auto detection_source = front_target_detected && omni_target_detected ? "front+omni"
-                              : front_target_detected                       ? "front"
-                              : omni_target_detected                        ? "omni"
-                                                                            : "none";
-      auto detection_color = front_target_detected || omni_target_detected ? cv::Scalar{0, 255, 0}
-                                                                           : cv::Scalar{0, 0, 255};
-      tools::draw_text(
-        debug_img, fmt::format("[{}] target: {}", current_state, detection_source), {10, 30},
-        detection_color);
-
-      // 开火状态：第一行大字，第二行明细（距离 / 是否真的发出 / 未开火原因）
-      tools::draw_text(debug_img, fire.title, {10, 85}, fire_color(fire.display_fire), 1.6, 4);
-      tools::draw_text(debug_img, fire.detail, {10, 118}, {205, 205, 205}, 0.7, 2);
-
-      for (const auto & armor : armors) {
-        tools::draw_points(debug_img, armor.points, {0, 255, 255});
-      }
-
       nlohmann::json data;
       data["target_detected"] = front_target_detected || omni_target_detected ? 1 : 0;
       data["front_target_detected"] = front_target_detected ? 1 : 0;
@@ -591,22 +578,7 @@ int main(int argc, char * argv[])
       }
 
       if (!targets.empty()) {
-        auto target = targets.front();
-        for (const auto & xyza : target.armor_xyza_list()) {
-          auto image_points =
-            solver.reproject_armor(xyza.head(3), xyza[3], target.armor_type, target.name);
-          tools::draw_points(debug_img, image_points, {0, 255, 0});
-        }
-
-        if (current_state != "switching") {
-          auto aim_point = aimer.debug_aim_point;
-          auto image_points = solver.reproject_armor(
-            aim_point.xyza.head(3), aim_point.xyza[3], target.armor_type, target.name);
-          tools::draw_points(
-            debug_img, image_points,
-            aim_point.valid ? cv::Scalar{0, 0, 255} : cv::Scalar{255, 0, 0});
-        }
-
+        const auto & target = targets.front();
         auto x = target.ekf_x();
         data["x"] = x[0];
         data["vx"] = x[1];
@@ -665,15 +637,67 @@ int main(int argc, char * argv[])
       data["tx_last_fire_flag"] = tx_stats.last_fire_flag;
       data["tx_write_failures_total"] = tx_stats.write_failures;
       data["periodic_tx_enabled"] = tx_stats.periodic_tx_enabled ? 1 : 0;
-      plotter->plot(data);
+      plotter->plot(std::move(data));
 
-      if (show_debug_window) {
-        cv::resize(debug_img, debug_img, {}, 0.5, 0.5);
-        cv::imshow("sentry_multithread_debug", debug_img);
+      if (show_debug_window && debug_display &&
+          debug_display->ready_for_frame("sentry_multithread_debug")) {
+        auto frame_image = img;
+        auto state_snapshot = current_state;
+        const std::string detection_source =
+          front_target_detected && omni_target_detected ? "front+omni"
+          : front_target_detected                       ? "front"
+          : omni_target_detected                        ? "omni"
+                                                        : "none";
+        const cv::Scalar detection_color = front_target_detected || omni_target_detected
+          ? cv::Scalar{0, 255, 0} : cv::Scalar{0, 0, 255};
+        auto fire_snapshot = fire;
+        auto armors_snapshot = armors;
+        auto targets_snapshot = targets;
+        auto solver_snapshot = solver;
+        const auto aim_point_snapshot = aimer.debug_aim_point;
+        debug_display->submit(
+          "sentry_multithread_debug",
+          [frame_image = std::move(frame_image), state_snapshot = std::move(state_snapshot),
+           detection_source, detection_color, fire_snapshot = std::move(fire_snapshot),
+           armors_snapshot = std::move(armors_snapshot),
+           targets_snapshot = std::move(targets_snapshot),
+           solver_snapshot = std::move(solver_snapshot), aim_point_snapshot]() {
+            auto debug_img = frame_image.clone();
+            tools::draw_text(
+              debug_img, fmt::format("[{}] target: {}", state_snapshot, detection_source),
+              {10, 30}, detection_color);
+            tools::draw_text(
+              debug_img, fire_snapshot.title, {10, 85},
+              fire_color(fire_snapshot.display_fire), 1.6, 4);
+            tools::draw_text(
+              debug_img, fire_snapshot.detail, {10, 118}, {205, 205, 205}, 0.7, 2);
+            for (const auto & armor : armors_snapshot) {
+              tools::draw_points(debug_img, armor.points, {0, 255, 255});
+            }
+            if (!targets_snapshot.empty()) {
+              const auto & target = targets_snapshot.front();
+              for (const auto & xyza : target.armor_xyza_list()) {
+                auto image_points = solver_snapshot.reproject_armor(
+                  xyza.head(3), xyza[3], target.armor_type, target.name);
+                tools::draw_points(debug_img, image_points, {0, 255, 0});
+              }
+              if (state_snapshot != "switching") {
+                auto image_points = solver_snapshot.reproject_armor(
+                  aim_point_snapshot.xyza.head(3), aim_point_snapshot.xyza[3],
+                  target.armor_type, target.name);
+                tools::draw_points(
+                  debug_img, image_points,
+                  aim_point_snapshot.valid ? cv::Scalar{0, 0, 255} : cv::Scalar{255, 0, 0});
+              }
+            }
+            cv::resize(debug_img, debug_img, {}, 0.5, 0.5);
+            return debug_img;
+          });
       }
     }
 
-    if (show_detection_window) {
+    if (show_detection_window && debug_display &&
+        debug_display->ready_for_frame("sentry_detection_view")) {
       cv::Mat selected_image;
       std::list<auto_aim::Armor> selected_armors;
       if (view_camera == "front") {
@@ -685,19 +709,25 @@ int main(int argc, char * argv[])
           selected_armors = std::move(frame->armors);
         }
       }
-      cv::imshow(
+      auto fire_snapshot = fire;
+      auto camera_name = view_camera;
+      debug_display->submit(
         "sentry_detection_view",
-        make_detection_view(selected_image, selected_armors, view_camera, fire));
+        [selected_image = std::move(selected_image),
+         selected_armors = std::move(selected_armors),
+         camera_name = std::move(camera_name),
+         fire_snapshot = std::move(fire_snapshot)]() {
+          return make_detection_view(selected_image, selected_armors, camera_name, fire_snapshot);
+        });
     }
 
     // ========== 更新 prev_state（必须在循环末尾） ==========
     prev_state = current_state;
 
-    if ((show_debug_window || show_detection_window) && cv::waitKey(1) == 'q') break;
+    if (debug_display && debug_display->quit_requested()) break;
   }
 
-  if (show_debug_window) cv::destroyWindow("sentry_multithread_debug");
-  if (show_detection_window) cv::destroyWindow("sentry_detection_view");
+  if (debug_display) debug_display->stop();
 
   return 0;
 }

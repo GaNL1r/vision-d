@@ -1401,6 +1401,15 @@ bool Tracker::update_target(
   };
   std::vector<Candidate> candidates;
 
+  // 同一帧多个检测框共享各可见模型板的预测观测量与 H*P*H^T，避免重复求雅可比。
+  std::vector<ArmorMatchPrior> match_priors(predicted_armors.size());
+  for (const int id : nearest_ids) {
+    if (id >= 0 && static_cast<std::size_t>(id) < match_priors.size()) {
+      match_priors[static_cast<std::size_t>(id)] = target_.prepare_armor_match_prior(id);
+    }
+  }
+  const bool reuse_pnp_candidates = solver_.pnp_physical_branch_selection_enabled();
+
   std::size_t detection_index = 0;
   for (auto armor_it = armors.begin(); armor_it != armors.end();
        ++armor_it, ++detection_index) {
@@ -1409,6 +1418,8 @@ bool Tracker::update_target(
     ++association_debug_.matching_detection_count;
 
     const auto observed_image_center = quad_center(armor.points);
+    const auto cached_pnp_candidates = reuse_pnp_candidates
+      ? solver_.pnp_candidates(armor) : std::vector<PnpCandidateDebug>{};
     for (const int id : nearest_ids) {
       const auto & predicted = predicted_armors[id];
       // 每个检测框和板号组合独立选择 IPPE 分支，避免先选错板号再固定错误姿态。
@@ -1419,16 +1430,18 @@ bool Tracker::update_target(
       const auto previous_rotation = id >= 0 &&
           static_cast<std::size_t>(id) < pnp_rotation_history_.size()
         ? pnp_rotation_history_[static_cast<std::size_t>(id)] : std::nullopt;
-      if (!solver_.solve(
-          solved_armor, predicted, rotation_prior, previous_rotation)) continue;
+      const bool solved = reuse_pnp_candidates
+        ? solver_.solve_from_candidates(
+            solved_armor, cached_pnp_candidates, predicted, rotation_prior, previous_rotation)
+        : solver_.solve(
+            solved_armor, predicted, rotation_prior, previous_rotation);
+      if (!solved) continue;
 
-      const auto predicted_ypd = tools::xyz2ypd(predicted.head(3));
-      const auto matches = target_.match_armors(solved_armor);
-      const auto match_it = std::find_if(
-        matches.begin(), matches.end(), [id](const auto & match) { return match.id == id; });
+      const auto & prior = match_priors[static_cast<std::size_t>(id)];
+      const auto predicted_ypd = prior.valid ? prior.ypd : tools::xyz2ypd(predicted.head(3));
+      const auto match = target_.match_armor_with_prior(solved_armor, prior);
       const double mahalanobis_distance =
-        match_it == matches.end() ? std::numeric_limits<double>::infinity()
-                                  : match_it->mahalanobis_distance;
+        match.valid ? match.mahalanobis_distance : std::numeric_limits<double>::infinity();
       const double angle_error =
         std::abs(tools::limit_rad(solved_armor.ypr_in_world[0] - predicted[3])) +
         std::abs(tools::limit_rad(solved_armor.ypd_in_world[0] - predicted_ypd[0]));

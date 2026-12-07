@@ -1,0 +1,179 @@
+# Daedalus (bevy_robomaster_simulator) 闭环自瞄仿真配置
+# 基于 configs/sentry_srm.yaml，仅将相机内参、手眼外参、弹道参数与默认运行开关对齐仿真器。
+enemy_color: "blue"
+
+#####-----神经网络参数-----#####
+yolo_name: yolov8
+infer_workers: 1
+infer_mode: latency
+classify_model: assets/tiny_resnet.onnx
+yolo11_model_path: assets/yolo11.xml
+yolov8_model_path: assets/yolov8.xml
+yolov5_model_path: assets/yolov5.xml
+device: CPU
+classifier_gamma: 0.5
+min_confidence: 0.5
+use_traditional: true
+
+#####-----ROI-----#####
+roi:
+  x: 420
+  y: 50
+  width: 600
+  height: 600
+
+use_roi: false
+
+#####-----传统方法参数-----#####
+threshold: 150
+max_angle_error: 45 # degree
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 1.5
+max_rectangular_error: 25 # degree
+
+#####-----tracker参数-----#####
+min_detect_count: 5
+max_temp_lost_count: 25
+outpost_max_temp_lost_count: 75
+candidate_target_separation_m: 0.65 # m
+
+balance_radius: 0.2 # m
+outpost_radius: 0.2765 # m
+base_radius: 0.3205 # m
+standard_radius: 0.22 # m
+balance_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1, 0.25, 0.25]
+outpost_initial_covariance_diagonal: [1, 64, 1, 64, 1, 81, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
+base_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
+standard_initial_position_variance: 1.0 # m²
+standard_initial_velocity_variance: 64.0 # (m/s)²
+standard_initial_center_yaw_variance: 0.4 # rad²
+# 平地仿真目标无大倾角摆动，收紧初始姿态方差与随机游走，防止远端深度误差泄漏到机身俯仰与 Z 轴速度。
+standard_initial_tilt_variance: 0.04 # rad²
+standard_initial_angular_velocity_variance: 100.0 # (rad/s)²
+standard_radius_variance: 0.0004 # m²
+# 如需在仿真中验证大长短轴 (high_low_elliptic / asymmetric) 的 r1/r2 独立估计，
+# 可将 standard_radius_delta_constraint 设为 false 并放宽 standard_radius_delta_variance。
+standard_radius_delta_variance: 0.000001 # m²
+standard_height_delta_variance: 1.0 # m²
+standard_geometry_constraint: false
+standard_radius_delta_constraint: true
+standard_joint_bootstrap_enabled: true
+standard_joint_bootstrap_corner_rms_max_px: 50.0
+association_image_corner_rms_max_px: 50.0
+standard_capture_bootstrap_updates: 0
+standard_translation_acceleration_variance: 100.0 # m²/s⁴
+standard_angular_acceleration_variance: 400.0 # rad²/s⁴
+balance_translation_acceleration_variance: 100.0 # m²/s⁴
+balance_angular_acceleration_variance: 400.0 # rad²/s⁴
+outpost_translation_acceleration_variance: 10.0 # m²/s⁴
+outpost_angular_acceleration_variance: 0.1 # rad²/s⁴
+base_translation_acceleration_variance: 100.0 # m²/s⁴
+base_angular_acceleration_variance: 400.0 # rad²/s⁴
+tracker_observation_model: uvl
+yaw_optimization_enabled: false
+esekf_iter_num: 5
+# 静止/匀速巡航维持低水平过程噪声（30.0）保证 plan_target_yaw 平滑；
+# 往返折返等持续高加速度机动由 Target 持续同向残差/NIS 检测自动放大倍率（最高 30x）接管。
+qxyz_common: [30.0, 30.0, 0.05]
+qyaw_common: 3.0
+qxyz_output: [1.0, 1.0, 1.0]
+qyaw_output: 0.01
+q_r: 0.0000001
+q_h: 0.0000001
+q_wpr: 0.0005
+r_sigma_angle: 0.1
+r_sigma_px_by_length_ratio: 0.2
+r_sigma_length_by_length_ratio: 0.3
+single_lightbar_update_enabled: true
+uvl_independent_factor_nis_gate: 13.28
+single_lightbar_length_ratio_gate: 0.2
+single_lightbar_angle_gate_rad: 0.2
+single_lightbar_position_ratio_gate: 5.0
+measurement_bearing_variance: 0.004
+measurement_elevation_variance: 0.004
+measurement_distance_variance_slope: 1.0
+measurement_distance_variance_offset: 1.0
+measurement_armor_yaw_variance_slope: 0.005
+measurement_armor_yaw_variance_offset: 0.09
+measurement_armor_tilt_variance: 0.09
+distance_update_r_scale: 1.0
+yaw_update_sigma_deg: 0.0
+tracker_max_prediction_gap: 0.15
+
+#####-----aimer参数-----#####
+yaw_offset: 0.0 # degree（仿真无机械零偏）
+pitch_offset: 0.0 # degree
+comming_angle: 60 # degree
+leaving_angle: 20 # degree
+left_yaw_offset: 0.0
+right_yaw_offset: 0.0
+decision_speed: 10 # rad/s
+aim_lateral_velocity_tau_ms: 100 # ms；恢复实机平滑滤波，保持静止/匀速小陀螺 plan_target_yaw 光滑
+
+#####-----Planner参数-----#####
+# 对齐 bevy_robomaster_simulator/config.toml (aerodynamics.enabled=false, speed=25.0, g=9.81)
+ballistic_resistance: 0.0
+ballistic_gravity: 9.81
+aim_bullet_speed_mps: 25.0
+fire_thresh: 0.003
+planner_tx_follow_rate_deg_s: 35
+planner_switch_preview_tx_enabled: true
+planner_tx_yaw_velocity_ff_scale: 1.0
+planner_tx_pitch_velocity_ff_scale: 1.0
+planner_tx_yaw_acceleration_ff_scale: 0.2
+planner_tx_pitch_acceleration_ff_scale: 0.2
+planner_switch_preview_window_steps: 5
+planner_tx_max_yaw_acc_rad_s2: 100
+planner_max_iter: 60
+planner_tx_mpc_rho: 1.0
+planner_gimbal_response_delay_ms: 40
+planner_preview_max_advance_deg: 0
+planner_preview_advance_rate_deg_s: 0
+max_yaw_acc: 100
+planner_switch_settle_tolerance_deg: 0.4
+Q_yaw: [9e6, 0]
+R_yaw: [1]
+max_pitch_acc: 100
+Q_pitch: [9e6, 0]
+R_pitch: [1]
+
+#####-----shooter参数-----#####
+first_tolerance: 5 # degree
+second_tolerance: 2 # degree
+judge_distance: 3 # m
+max_shoot_distance: 8 # m
+auto_fire: true
+
+#####-----Daedalus 仿真相机内参与手眼外参-----#####
+# 1440x1080, fov_y=45 deg => fx=fy=540/tan(22.5 deg)=1303.6753236814713, cx=720, cy=540
+R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+
+camera_matrix: [1303.6753236814713, 0, 720.0, 0, 1303.6753236814713, 540.0, 0, 0, 1]
+distort_coeffs: [0, 0, 0, 0, 0]
+pnp_lightbar_length: 0.056 # m，与 Daedalus vehicle.glb / HERO.glb 装甲灯条长度一致
+pnp_physical_branch_selection_enabled: true
+pnp_reprojection_max_px: 2.0 # 仿真 1440x1080 渲染抗锯齿放宽到 2 px，避免误拒合法帧
+pnp_gravity_sigma_deg: 15.0
+pnp_gravity_weight: 1.0
+pnp_rotation_sigma_deg: 20.0
+pnp_branch_hysteresis_cost: 0.05
+
+# 相机光学系 (+X右/+Y下/+Z前) -> ROS FLU 云台/枪口系 (+X前/+Y左/+Z上)
+R_camera2gimbal: [0, 0, 1, -1, 0, 0, 0, -1, 0]
+# vehicle.glb 中 CAM_DIRECTION 相对 SHOT_DIRECTION 在 ROS FLU 枪口系下的精确偏移 (m)
+t_camera2gimbal: [0.08107, 0.00019, 0.05715]
+
+runtime:
+  sentry_sim_auto_aim:
+    enable_tx: true
+    enable_fire: true
+    show: true
+    debug_udp: false
+    debug_jsonl_path: ""
+    record_video_path: ""
+    bullet_speed_mps: 25.0
+    use_aimer_direct: false

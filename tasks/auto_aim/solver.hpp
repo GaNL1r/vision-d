@@ -4,7 +4,9 @@
 #include <Eigen/Dense>  // 必须在opencv2/core/eigen.hpp上面
 #include <Eigen/Geometry>
 #include <opencv2/core/eigen.hpp>
+#include <array>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "armor.hpp"
@@ -46,6 +48,19 @@ public:
     std::optional<Eigen::Matrix3d> predicted_rotation = std::nullopt,
     std::optional<Eigen::Matrix3d> previous_pnp_rotation = std::nullopt) const;
 
+  // 复用同一检测已求得的 IPPE 候选分支，避免同帧多模型板关联重复运行 solvePnPGeneric。
+  bool solve_from_candidates(
+    Armor & armor,
+    const std::vector<PnpCandidateDebug> & candidates,
+    std::optional<Eigen::Vector4d> predicted_armor = std::nullopt,
+    std::optional<Eigen::Matrix3d> predicted_rotation = std::nullopt,
+    std::optional<Eigen::Matrix3d> previous_pnp_rotation = std::nullopt) const;
+
+  bool pnp_physical_branch_selection_enabled() const noexcept
+  {
+    return pnp_physical_branch_selection_enabled_;
+  }
+
   // 返回当前角点对应的全部 IPPE 候选，不改变 Armor 和 Tracker 状态。
   std::vector<PnpCandidateDebug> pnp_candidates(const Armor & armor) const;
 
@@ -65,6 +80,14 @@ public:
     const Eigen::Matrix3d & R_armor2world,
     ArmorType type) const;
 
+  // 仅投影单侧灯条上下端点（左：0/3，右：1/2）并保留双精度，
+  // 既避免 UVL 雅可比热点产生容器/OpenCV 分配，又消除 float32 量化在 eps=1e-6 差分中的阶梯误差。
+  std::pair<Eigen::Vector2d, Eigen::Vector2d> reproject_armor_bar_pose(
+    const Eigen::Vector3d & xyz_in_world,
+    const Eigen::Matrix3d & R_armor2world,
+    ArmorType type,
+    bool is_left) const;
+
   double oupost_reprojection_error(Armor armor, const double & picth);
 
   std::vector<cv::Point2f> world2pixel(const std::vector<cv::Point3f> & worldPoints);
@@ -72,15 +95,34 @@ public:
 private:
   cv::Mat camera_matrix_;
   cv::Mat distort_coeffs_;
+  double fx_ = 0.0;
+  double fy_ = 0.0;
+  double cx_ = 0.0;
+  double cy_ = 0.0;
+  double k1_ = 0.0;
+  double k2_ = 0.0;
+  double p1_ = 0.0;
+  double p2_ = 0.0;
+  double k3_ = 0.0;
   Eigen::Matrix3d R_gimbal2imubody_;
   Eigen::Matrix3d R_camera2gimbal_;
+  Eigen::Matrix3d R_camera2gimbal_T_;
   Eigen::Vector3d t_camera2gimbal_;
+  Eigen::Vector3d t_gimbal2camera_;
   Eigen::Matrix3d R_gimbal2world_;
+  Eigen::Matrix3d R_world2camera_;
   // PnP 角点对应的灯条有效长度，单位为 m；由配置决定，避免仿真尺寸污染实车默认值。
   double lightbar_length_;
   std::vector<cv::Point3f> big_armor_points_;
   std::vector<cv::Point3f> small_armor_points_;
+  std::array<Eigen::Vector3d, 4> big_armor_points_eigen_;
+  std::array<Eigen::Vector3d, 4> small_armor_points_eigen_;
 
+  void update_world2camera_cache() noexcept;
+  Eigen::Vector2d project_camera_point_double(
+    const Eigen::Vector3d & point_in_camera) const noexcept;
+  cv::Point2f project_camera_point(const Eigen::Vector3d & point_in_camera) const noexcept;
+  const std::array<Eigen::Vector3d, 4> & armor_points_eigen(ArmorType type) const noexcept;
   const std::vector<cv::Point3f> & armor_points(ArmorType type) const;
   // yaw 优化相对原始 PnP yaw 的最大允许修正，单位为 rad。
   double max_yaw_optimization_correction_;

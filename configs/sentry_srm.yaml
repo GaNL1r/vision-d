@@ -108,7 +108,7 @@ base_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0, 0.
 standard_initial_position_variance: 1.0 # m²
 standard_initial_velocity_variance: 64.0 # (m/s)²
 standard_initial_center_yaw_variance: 0.4 # rad²
-standard_initial_tilt_variance: 0.25 # rad²，roll/pitch 初始 SO(3) 局部误差方差
+standard_initial_tilt_variance: 0.16 # rad²，roll/pitch 初始 SO(3) 局部误差方差（兼顾实机坡度与远端抑制）
 standard_initial_angular_velocity_variance: 100.0 # (rad/s)²
 standard_radius_variance: 0.0004 # m²，对应 2 cm 软先验
 standard_radius_delta_variance: 0.000001 # m²，两组半径差约束方差
@@ -133,13 +133,15 @@ base_angular_acceleration_variance: 400.0 # rad²/s⁴
 tracker_observation_model: uvl
 yaw_optimization_enabled: false # SO(3) 初值保留 PnP 的完整姿态，避免简化 yaw 模型单独改写姿态
 esekf_iter_num: 5
-qxyz_common: [3.0, 3.0, 0.1] # 车体系平移加速度噪声方差
+# 150 FPS (dt≈6.7 ms) 下 Piecewise White Noise 的 Q_vv=q*dt²；80.0 对应单步 Q_vv=0.0036，
+# 与仿真 90 FPS 下的 30.0 等效，保证静止/巡航平滑；急刹折返时由持续机动检测器（最高 40x）接管。
+qxyz_common: [80.0, 80.0, 0.1] # 车体系平移加速度噪声方差
 qyaw_common: 30.0 # rad²/s⁴
 qxyz_output: [1.0, 1.0, 1.0] # 前哨站车体系平移加速度噪声方差
 qyaw_output: 0.01 # rad²/s⁴
 q_r: 0.0000001
 q_h: 0.0000001
-q_wpr: 0.01 # rad²/s，roll/pitch 随机游走
+q_wpr: 0.004 # rad²/s，roll/pitch 随机游走（保留 ±6° 真机起伏余量同时抑制远端俯仰泄漏）
 r_sigma_angle: 0.1 # rad
 r_sigma_px_by_length_ratio: 0.2
 r_sigma_length_by_length_ratio: 0.3
@@ -186,7 +188,7 @@ planner_switch_preview_window_steps: 8 # 预测步长为 10 ms；8 步即 80 ms
 planner_tx_max_yaw_acc_rad_s2: 50 # 实际发送角的加速度上限，与主 Planner 的 max_yaw_acc 独立
 planner_max_iter: 60 # TinyMPC 每帧最大迭代次数
 planner_tx_mpc_rho: 1.0 # TX MPC ADMM 惩罚参数；独立于主 Planner solver
-planner_gimbal_response_delay_ms: 17 # ms；当前回放 TX/RX 有效对齐中位数，先作为基准
+planner_gimbal_response_delay_ms: 13 # ms；按真机日志 TX/RX 最小 MAE (9~12 ms + 串口发包开销) 对齐
 planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
 planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
 max_yaw_acc: 50 # rad/s²；主 Planner yaw 约束，不控制最终 TX 换板过渡

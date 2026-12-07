@@ -37,6 +37,7 @@
 #include "tasks/auto_aim/solver.hpp"
 #include "tasks/auto_aim/tracker.hpp"
 #include "tasks/auto_aim/yolo.hpp"
+#include "tools/async_debug_display.hpp"
 #include "tools/async_video_recorder.hpp"
 #include "tools/exiter.hpp"
 #include "tools/frame_telemetry_sink.hpp"
@@ -177,12 +178,18 @@ int run(int argc, char * argv[])
     }
   }
   std::unique_ptr<tools::AsyncVideoRecorder> video_recorder;
+  std::unique_ptr<tools::AsyncDebugDisplay> debug_display;
+  if (show) {
+    // 实时调试画面放进独占后台线程并限频 30 Hz，避免 clone/resize/imshow/waitKey 阻塞 150 FPS 控制链路。
+    debug_display = std::make_unique<tools::AsyncDebugDisplay>(33ms);
+  }
   tools::TxCommandRateWindow tx_rate_window;
 
   auto last_status_log = std::chrono::steady_clock::now();
   std::optional<std::chrono::steady_clock::time_point> previous_process_started_at;
   sentry::RunMetrics run_metrics;
   while (!exiter.exit()) {
+    if (debug_display && debug_display->quit_requested()) break;
     if (gimbal_sweep && sweep_started_at) {
       const auto now = std::chrono::steady_clock::now();
       if (now - *sweep_started_at >=
@@ -262,13 +269,16 @@ int run(int argc, char * argv[])
       continue;
     }
 
-    sentry::RawObservationSnapshot raw_observations;
+    // 跟踪前仅做极轻量的原始观测列表拷贝；PnP 候选求解与 JSON 组装推迟到下发 TX 之后，不挤占控制延迟。
+    std::list<auto_aim::Armor> raw_armors_before_tracking;
+    std::list<auto_aim::Lightbar> raw_lightbars_before_tracking;
+    const bool need_raw_observations = jsonl && jsonl->enabled();
     const sentry::RawFrameObserver raw_observer =
-        jsonl && jsonl->enabled()
-        ? sentry::RawFrameObserver{[&raw_observations](
-              const auto & armors, const auto & lightbars, const auto & solver) {
-              raw_observations = sentry::capture_raw_observations(
-                  armors, lightbars, solver);
+        need_raw_observations
+        ? sentry::RawFrameObserver{[&raw_armors_before_tracking, &raw_lightbars_before_tracking](
+              const auto & armors, const auto & lightbars, const auto &) {
+              raw_armors_before_tracking = armors;
+              raw_lightbars_before_tracking = lightbars;
           }}
         : sentry::RawFrameObserver{};
     auto tracking = aim_core.track(
@@ -411,6 +421,11 @@ int run(int argc, char * argv[])
       const auto pipeline_stats = capture.stats();
       const auto telemetry_build_started_at = std::chrono::steady_clock::now();
       const bool record_jsonl = jsonl && jsonl->enabled();
+      sentry::RawObservationSnapshot raw_observations;
+      if (record_jsonl) {
+        raw_observations = sentry::capture_raw_observations(
+            raw_armors_before_tracking, raw_lightbars_before_tracking, solver);
+      }
       sentry::FrameTelemetryInput telemetry_input{
           options, frame, pipeline_stats, video_submission,
           video_recorder != nullptr, armors, targets,
@@ -437,12 +452,34 @@ int run(int argc, char * argv[])
       telemetry.emit(std::move(data), telemetry_build_started_at, record_jsonl);
     }
 
-    if (show) {
-      const auto debug_image = auto_aim::render_debug_view(
-          frame.image, frame.sequence, armors, targets, solver, aimer,
-          aimer_called, tracker_state, command);
-      cv::imshow("sentry_auto_aim_test", debug_image);
-      if (cv::waitKey(1) == 'q') break;
+    if (debug_display) {
+      if (debug_display->ready_for_frame("sentry_auto_aim_test")) {
+        // 仅在 30 Hz 刷新拍按值快照只读状态；frame.image 通过 cv::Mat 引用计数零拷贝交给显示线程渲染。
+        auto frame_image = frame.image;
+        const auto frame_sequence = frame.sequence;
+        auto armors_snapshot = armors;
+        auto targets_snapshot = targets;
+        auto solver_snapshot = solver;
+        const auto aim_point_snapshot = aimer.debug_aim_point;
+        const auto aimer_called_snapshot = aimer_called;
+        auto tracker_state_snapshot = tracker_state;
+        const auto command_snapshot = command;
+        debug_display->submit(
+          "sentry_auto_aim_test",
+          [frame_image = std::move(frame_image), frame_sequence,
+           armors_snapshot = std::move(armors_snapshot),
+           targets_snapshot = std::move(targets_snapshot),
+           solver_snapshot = std::move(solver_snapshot),
+           aim_point_snapshot, aimer_called_snapshot,
+           tracker_state_snapshot = std::move(tracker_state_snapshot),
+           command_snapshot]() {
+            return auto_aim::render_debug_view(
+              frame_image, frame_sequence, armors_snapshot, targets_snapshot,
+              solver_snapshot, aim_point_snapshot, aimer_called_snapshot,
+              tracker_state_snapshot, command_snapshot);
+          });
+      }
+      if (debug_display->quit_requested()) break;
     }
 
     if (gimbal_sweep && !sweep_frame_abort_reason.empty()) {
@@ -507,7 +544,15 @@ int run(int argc, char * argv[])
       tools::logger()->error("[JSONL] {}", final_jsonl_stats.error);
     }
   }
-  if (show) cv::destroyWindow("sentry_auto_aim_test");
+  if (debug_display) {
+    debug_display->stop();
+    const auto display_stats = debug_display->stats();
+    tools::logger()->info(
+      "[Display] submitted={} displayed={} overwritten={} throttled={} error={}",
+      display_stats.submitted_frames, display_stats.displayed_frames,
+      display_stats.overwritten_frames, display_stats.throttled_frames,
+      display_stats.error.empty() ? "none" : display_stats.error);
+  }
   return 0;
 }
 }  // namespace

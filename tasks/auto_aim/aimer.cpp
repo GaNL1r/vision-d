@@ -90,11 +90,11 @@ io::Command Aimer::aim_impl(
   auto future = timestamp;
   if (to_now) {
     future = aim_start;
-    target.predict(future);
+    target.predict_state_only(future);
   }
   else {
     // 离线测试由调用方决定 timestamp 的语义，不擅自增加固定耗时。
-    target.predict(future);
+    target.predict_state_only(future);
   }
 
   debug_base_prediction_dt =
@@ -128,7 +128,8 @@ io::Command Aimer::aim_impl(
   int final_lock_id = lock_id_;
   int fixed_armor_id = -1;
   int fixed_candidate_lock_id = lock_id_;
-  std::vector<Target> iteration_target(10, target);  // 创建10个目标副本用于迭代预测
+  // 复用单份目标副本按增量时刻推演，避免每帧预拷贝 10 份完整 EKF Target。
+  Target iteration_target = target;
 
   // 每帧最多记录一个初始种子和十次试算；该固定缓冲只供 JSONL 诊断读取。
   const auto append_iteration_trace = [this](
@@ -160,14 +161,14 @@ io::Command Aimer::aim_impl(
       future + std::chrono::microseconds(static_cast<int>(input_fly_time * 1e6));
     final_prediction_dt =
       std::chrono::duration<double>(predict_time - timestamp).count();
-    iteration_target[iter].predict(predict_time);
+    iteration_target.predict_state_only(predict_time);
 
     // 首轮按预测命中时刻选板；同一次飞行时间求解固定板号，
     // 只更新该板的预测位置，避免迭代中的板号变化破坏飞行时间收敛。
     AimPoint aim_point;
     if (fixed_armor_id < 0) {
       int candidate_lock_id = lock_id_;
-      aim_point = choose_aim_point(iteration_target[iter], candidate_lock_id);
+      aim_point = choose_aim_point(iteration_target, candidate_lock_id);
       if (!aim_point.valid || aim_point.armor_id < 0) {
         debug_aim_point = aim_point;
         return {false, false, 0, 0};
@@ -175,13 +176,11 @@ io::Command Aimer::aim_impl(
       fixed_armor_id = aim_point.armor_id;
       fixed_candidate_lock_id = candidate_lock_id;
     } else {
-      const auto predicted_armors = iteration_target[iter].armor_xyza_list();
-      const auto fixed_index = static_cast<std::size_t>(fixed_armor_id);
-      if (fixed_index >= predicted_armors.size()) {
+      if (fixed_armor_id >= iteration_target.armor_num()) {
         debug_aim_point.valid = false;
         return {false, false, 0, 0};
       }
-      aim_point = {true, predicted_armors[fixed_index], fixed_armor_id};
+      aim_point = {true, iteration_target.armor_xyza(fixed_armor_id), fixed_armor_id};
     }
     debug_aim_point = aim_point;
 

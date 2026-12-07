@@ -638,6 +638,9 @@ private:
     Phase phase = Phase::tracking;
     int trajectory_target_id = -1;
     bool settling_from_armor_switch = false;
+    bool settling_raw_valid = false;
+    double settling_raw_yaw = 0.0;       // 上一帧同板 raw_yaw（wrapped rad）。
+    double settling_raw_velocity = 0.0;  // settling 期间同板实测速率平滑估计（rad/s）。
     int preview_candidate_id = -1;
     int preview_candidate_count = 0;
     // 确认后冻结端点，避免每帧更新预览使过渡参考重新起跳。

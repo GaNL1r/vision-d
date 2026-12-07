@@ -111,7 +111,7 @@ AimPlanFrame AimPipeline::plan(
             auto target = aim_targets.front();
             const auto planner_start = std::chrono::steady_clock::now();
             result.planner_start_steady_ns = tools::steady_ns(planner_start);
-            target.predict(planner_start);
+            target.predict_state_only(planner_start);
             // 串口 pitch 与轨迹 pitch 符号相反；位置和速度必须同时转换。
             const auto planner_state = auto_aim::PlannerState{
                 gimbal_state.yaw, gimbal_state.yaw_vel,

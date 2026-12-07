@@ -1,13 +1,17 @@
 #include <Eigen/Geometry>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <list>
+#include <mutex>
 #include <stdexcept>
 #include <opencv2/core.hpp>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "tools/async_debug_display.hpp"
 #include "tools/gimbal_sweep_trajectory.hpp"
 #include "src/sentry_auto_aim/aim_pipeline.hpp"
 #include "tasks/auto_aim/control/command_policy.hpp"
@@ -187,6 +191,121 @@ void test_tracking_matches_reference(const std::string & config_path)
     }
     require(saw_target, "tracking fixture must exercise a nonempty target");
 }
+
+void test_async_debug_display_nonblocking_and_keys()
+{
+    std::mutex state_mutex;
+    std::vector<int> shown_ids;
+    std::vector<std::string> destroyed_windows;
+    std::thread::id gui_thread_id;
+    bool gui_thread_consistent = true;
+    std::atomic<int> next_key{-1};
+
+    auto record_thread = [&]() {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        const auto current = std::this_thread::get_id();
+        if (gui_thread_id == std::thread::id{}) {
+            gui_thread_id = current;
+        } else if (gui_thread_id != current) {
+            gui_thread_consistent = false;
+        }
+    };
+
+    tools::AsyncDebugDisplay::Backend slow_backend{
+        [&](const std::string &, const cv::Mat & frame) {
+            record_thread();
+            // 模拟 X11 / 远程桌面刷新阻塞 25 ms，验证提交线程绝不等待。
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            std::lock_guard<std::mutex> lock(state_mutex);
+            shown_ids.push_back(static_cast<int>(frame.at<std::uint8_t>(0, 0)));
+        },
+        [&](int) {
+            record_thread();
+            return next_key.exchange(-1);
+        },
+        [&](const std::string & name) {
+            record_thread();
+            std::lock_guard<std::mutex> lock(state_mutex);
+            destroyed_windows.push_back(name);
+        }};
+
+    {
+        tools::AsyncDebugDisplay display(std::chrono::milliseconds(0), slow_backend);
+        const auto submit_started = std::chrono::steady_clock::now();
+        for (int i = 1; i <= 30; ++i) {
+            require(
+                display.submit("win_a", [i]() {
+                    return cv::Mat(4, 4, CV_8UC1, cv::Scalar(i));
+                }),
+                "zero-interval async display must accept every submission");
+        }
+        const auto submit_elapsed_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - submit_started).count();
+        require(submit_elapsed_ms < 20.0,
+                "30 submissions must not block on slow 25ms/frame display backend");
+
+        // 等待最新帧展示完成并验证单槽覆盖语义。
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < wait_deadline) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex);
+                if (!shown_ids.empty() && shown_ids.back() == 30) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            require(!shown_ids.empty() && shown_ids.back() == 30,
+                    "single-slot overwrite must display the latest submitted frame");
+        }
+        const auto stats = display.stats();
+        require(stats.submitted_frames == 30 && stats.overwritten_frames > 0 &&
+                stats.displayed_frames < 30,
+                "slow backend must drop intermediate frames via single-slot overwrite");
+
+        // 测试自定义按键转发与 'q' 退出标记。
+        next_key.store('f');
+        const auto key_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        std::optional<int> polled;
+        while (std::chrono::steady_clock::now() < key_deadline) {
+            polled = display.poll_key();
+            if (polled) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        require(polled && *polled == 'f' && !display.quit_requested(),
+                "non-quit key must be forwarded without triggering quit");
+
+        next_key.store('q');
+        const auto quit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (std::chrono::steady_clock::now() < quit_deadline && !display.quit_requested()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        require(display.quit_requested(), "'q' key must set quit_requested");
+        display.stop();
+    }
+    require(gui_thread_consistent &&
+            destroyed_windows.size() == 1 && destroyed_windows.front() == "win_a",
+            "all HighGUI operations including destroyWindow must run on one dedicated thread");
+
+    // 测试节流逻辑：min_interval 内跳过重复提交。
+    tools::AsyncDebugDisplay throttled_display(
+        std::chrono::milliseconds(200),
+        tools::AsyncDebugDisplay::Backend{
+            [](const std::string &, const cv::Mat &) {},
+            [](int) { return -1; },
+            [](const std::string &) {}});
+    require(throttled_display.ready_for_frame("win_t"),
+            "first frame must pass rate limit");
+    require(throttled_display.submit_image("win_t", cv::Mat(4, 4, CV_8UC1, cv::Scalar(1))),
+            "first submission must succeed");
+    require(!throttled_display.ready_for_frame("win_t"),
+            "immediate next frame must be throttled");
+    require(!throttled_display.submit_image("win_t", cv::Mat(4, 4, CV_8UC1, cv::Scalar(2))),
+            "throttled submission must be ignored");
+    require(throttled_display.stats().throttled_frames == 1,
+            "throttled submission must increment throttled counter");
+    throttled_display.stop();
+}
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -198,5 +317,6 @@ int main(int argc, char ** argv)
     test_shutdown_telemetry();
     test_empty_target_core(argv[1]);
     test_tracking_matches_reference(argv[1]);
+    test_async_debug_display_nonblocking_and_keys();
     return 0;
 }

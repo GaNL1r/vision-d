@@ -65,7 +65,7 @@ add_executable(sentry_aim_core_test
     src/sentry_auto_aim/frame_telemetry.cpp
 )
 target_link_libraries(sentry_aim_core_test
-    ${OpenCV_LIBS} fmt::fmt yaml-cpp sentry_auto_aim_pipeline tools nlohmann_json::nlohmann_json)
+    ${OpenCV_LIBS} fmt::fmt yaml-cpp sentry_auto_aim_pipeline tools async_debug_display nlohmann_json::nlohmann_json)
 add_test(NAME sentry_aim_core_test
     COMMAND sentry_aim_core_test "${CMAKE_CURRENT_SOURCE_DIR}/configs/sentry_srm.yaml")
 set_tests_properties(sentry_aim_core_test PROPERTIES
@@ -78,6 +78,12 @@ add_executable(planner_tx_gate_test tests/planner_tx_gate_test.cpp)
 target_link_libraries(planner_tx_gate_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim_core tools)
 add_test(NAME planner_tx_gate_test COMMAND planner_tx_gate_test)
 set_tests_properties(planner_tx_gate_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(talos_sim_bridge_test tests/talos_sim_bridge_test.cpp)
+target_link_libraries(talos_sim_bridge_test ${OpenCV_LIBS} fmt::fmt yaml-cpp sentry_auto_aim_pipeline tools)
+add_test(NAME talos_sim_bridge_test
+    COMMAND talos_sim_bridge_test "${CMAKE_CURRENT_SOURCE_DIR}/configs/sim_daedalus.yaml")
+set_tests_properties(talos_sim_bridge_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(planner_tx_jsonl_replay tools/planner_tx_jsonl_replay.cpp)
 target_link_libraries(planner_tx_jsonl_replay ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim_core tools nlohmann_json::nlohmann_json)
@@ -168,7 +174,7 @@ add_executable(planner_test tests/planner_test.cpp)
 target_link_libraries(planner_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
 
 add_executable(sentry_multithread src/sentry_multithread.cpp)
-target_link_libraries(sentry_multithread fmt::fmt yaml-cpp auto_aim omniperception tools io ${OpenCV_LIBS})
+target_link_libraries(sentry_multithread fmt::fmt yaml-cpp auto_aim omniperception tools io async_debug_display ${OpenCV_LIBS})
 
 # 独立自瞄入口，不依赖全向感知模块。
 add_executable(sentry_auto_aim_test
@@ -178,7 +184,12 @@ add_executable(sentry_auto_aim_test
     src/sentry_auto_aim/run_summary.cpp
     src/sentry_auto_aim/frame_telemetry.cpp
 )
-target_link_libraries(sentry_auto_aim_test fmt::fmt yaml-cpp auto_aim sentry_auto_aim_pipeline tools io async_video_recorder ${OpenCV_LIBS})
+target_link_libraries(sentry_auto_aim_test fmt::fmt yaml-cpp auto_aim sentry_auto_aim_pipeline tools io async_video_recorder async_debug_display ${OpenCV_LIBS})
+
+# Daedalus Talos 共享内存闭环自瞄仿真入口（复用 YOLO 与 AimPipeline，不依赖实体相机和串口）。
+add_executable(sentry_sim_auto_aim src/sentry_sim_auto_aim.cpp)
+target_link_libraries(sentry_sim_auto_aim
+    fmt::fmt yaml-cpp auto_aim sentry_auto_aim_pipeline tools async_video_recorder async_debug_display nlohmann_json::nlohmann_json ${OpenCV_LIBS})
 
 # 使用已录制视频离线测量 YOLO 检测吞吐，不启动 Tracker 或设备通信。
 add_executable(yolo_video_benchmark tools/yolo_video_benchmark.cpp)

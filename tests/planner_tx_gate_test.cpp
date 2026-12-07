@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "tasks/auto_aim/aimer.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
 
 namespace
@@ -295,6 +296,208 @@ void test_opposite_direction_and_legacy_config()
     require(std::abs(degrees(legacy_third.tx_yaw) - 0.15) < 1e-3,
         "legacy recovery step must remain 0.15 degrees per frame");
 }
+
+void test_settling_velocity_gate_and_reversal_no_runaway()
+{
+    auto_aim::Planner planner(
+        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+
+    auto step_target = [&](int elapsed_ms, double yaw_deg, double vel_deg_s, int armor_id) {
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.command_target_yaw = static_cast<float>(yaw_deg * kRadPerDegree);
+        plan.command_target_yaw_vel = static_cast<float>(vel_deg_s * kRadPerDegree);
+        plan.command_target_yaw_reference_valid = true;
+        plan.command_target_pitch = 0.0F;
+        plan.command_target_pitch_vel = 0.0F;
+        plan.command_target_pitch_acc = 0.0F;
+        plan.pitch = 0.0F;
+        plan.pitch_vel = 0.0F;
+        plan.pitch_acc = 0.0F;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = armor_id;
+
+        const auto now = std::chrono::steady_clock::time_point{} +
+            std::chrono::milliseconds(elapsed_ms);
+        const auto_aim::PlannerState feedback{yaw_deg * kRadPerDegree, 0.0, 0.0, 0.0};
+        planner.prepare_control_yaw(plan, 1, armor_id, feedback, now, nullptr, now);
+        return plan;
+    };
+
+    // 1. 模拟 60~80 Hz 下近距离小陀螺换板（+11 deg 阶跃到以 -35 deg/s 反向移动的新板），
+    //    验证 settling 不会在高速穿越 fire_thresh_ 时提前切入直跟导致飞车。
+    step_target(0, 88.0, -15.0, 0);
+    step_target(13, 87.8, -15.0, 0);
+    double target_yaw_deg = 99.5;
+    constexpr double kMovingVelDegS = -35.0;
+    bool settled = false;
+    double max_overshoot_deg = 0.0;
+    for (int step = 1; step <= 45; ++step) {
+        const int t_ms = 13 + step * 13;
+        target_yaw_deg += kMovingVelDegS * 0.013;
+        const auto plan = step_target(t_ms, target_yaw_deg, kMovingVelDegS, 1);
+        const double tx_deg = degrees(plan.tx_yaw);
+        if (tx_deg > target_yaw_deg) {
+            max_overshoot_deg = std::max(max_overshoot_deg, tx_deg - target_yaw_deg);
+        }
+        if (plan.tx_timeline_phase == 0 && plan.tx_to_raw_error_rad < 0.003) {
+            settled = true;
+        }
+        if (step >= 25) {
+            require(std::abs(tx_deg - target_yaw_deg) < 1.0,
+                "TX yaw must stay locked after settling instead of running away");
+        }
+    }
+    require(settled, "settling must eventually converge and enter direct tracking");
+    require(max_overshoot_deg < 3.0,
+        "settling overshoot must remain bounded without runaway");
+
+    // 2. 模拟直跟阶段目标突然反向（如折返平移靶 +45 -> -45 deg/s，60 Hz dt=17ms），
+    //    验证不会卡死在 rejected_count=1 沿旧斜率飞车。
+    auto_aim::Planner reversal_planner(
+        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+    auto step_rev = [&](int elapsed_ms, double yaw_deg, double vel_deg_s) {
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.command_target_yaw = static_cast<float>(yaw_deg * kRadPerDegree);
+        plan.command_target_yaw_vel = static_cast<float>(vel_deg_s * kRadPerDegree);
+        plan.command_target_yaw_reference_valid = true;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = 0;
+        const auto now = std::chrono::steady_clock::time_point{} +
+            std::chrono::milliseconds(elapsed_ms);
+        const auto_aim::PlannerState feedback{yaw_deg * kRadPerDegree, vel_deg_s * kRadPerDegree, 0.0, 0.0};
+        reversal_planner.prepare_control_yaw(plan, 1, 0, feedback, now, nullptr, now);
+        return plan;
+    };
+
+    double y = 0.0;
+    int t_ms = 0;
+    for (int i = 0; i < 15; ++i) {
+        step_rev(t_ms, y, 45.0);
+        t_ms += 17;
+        y += 45.0 * 0.017;
+    }
+    double max_err_after_reversal = 0.0;
+    for (int i = 0; i < 25; ++i) {
+        y -= 45.0 * 0.017;
+        const auto plan = step_rev(t_ms, y, -45.0);
+        t_ms += 17;
+        const double err = std::abs(degrees(plan.tx_yaw) - y);
+        max_err_after_reversal = std::max(max_err_after_reversal, err);
+        if (i >= 15) {
+            require(err < 0.5,
+                "direct_tracking must converge back after target velocity reversal");
+        }
+    }
+    require(max_err_after_reversal < 4.0,
+        "target velocity reversal must not cause unbounded yaw drift");
+
+    // 3. 模拟 60 Hz 下高速小陀螺单板弧线（ω=8 rad/s，幅值 6 deg，二阶角加速度 ~384 deg/s²），
+    //    验证解析速度前馈能消除曲率滞后，使直跟段保持在 fire_thresh_ 内高占空比开火。
+    auto_aim::Planner curve_planner(
+        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+    constexpr double kOmega = 8.0;
+    constexpr double kAmpRad = 6.0 * kRadPerDegree;
+    int fired_frames = 0;
+    int eval_frames = 0;
+    for (int step = 0; step < 30; ++step) {
+        const double t_s = step * 0.016;
+        const double theta = -kAmpRad * std::sin(kOmega * t_s);
+        const double theta_dot = -kAmpRad * kOmega * std::cos(kOmega * t_s);
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.command_target_yaw = static_cast<float>(theta);
+        plan.command_target_yaw_vel = static_cast<float>(theta_dot);
+        plan.command_target_yaw_reference_valid = true;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = 0;
+        const auto now = std::chrono::steady_clock::time_point{} +
+            std::chrono::milliseconds(step * 16);
+        const auto_aim::PlannerState feedback{theta, theta_dot, 0.0, 0.0};
+        curve_planner.prepare_control_yaw(plan, 1, 0, feedback, now, nullptr, now);
+        if (step >= 5) {
+            ++eval_frames;
+            if (plan.fire) ++fired_frames;
+        }
+    }
+    require(fired_frames * 10 >= eval_frames * 8,
+        "60 Hz curved spinning plate tracking must sustain >= 80% Planner fire availability");
+}
+
+void test_fast_approaching_target_far_horizon_clamped()
+{
+    auto_aim::Planner planner(
+        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+    auto_aim::Aimer aimer("configs/sentry_srm.yaml");
+    // 目标在 2.6 m 处以 -3.5 m/s 直冲我方，约 0.74 s 后匀速外推穿身（< 1.0 s HORIZON）。
+    // 当前步（next_step=2）仍完全可打，远期外推步应末端保持而不抛 Unsolvable 丢控。
+    Eigen::VectorXd state(13);
+    state << 2.6, -3.5, 0.0, 0.0, -0.2, 0.0, 0.0, 3.0, 0.22, 0.0, 0.0, 0.0, 0.0;
+    const auto now = std::chrono::steady_clock::now();
+    auto target = auto_aim::Target::from_prediction_state(
+        state, auto_aim::ArmorName::four, 4, now);
+    auto_aim::SwitchPreview preview{};
+    const auto plan = planner.plan(
+        target, 25.0, auto_aim::PlannerState{0.0, 0.0, 0.0, 0.0}, 0, &aimer, &preview);
+    require(plan.control && plan.diagnostic_valid && preview.valid,
+        "fast approaching target must remain controllable when far-horizon crosses origin");
+}
+
+void test_settling_observed_velocity_eliminates_acceleration_lag()
+{
+    auto_aim::Planner planner(
+        "configs/sentry_srm.yaml", {}, auto_aim::PlannerMode::tx_pitch_only);
+    auto step = [&](int elapsed_ms, double yaw_deg, double model_vel_deg_s, int armor_id) {
+        auto_aim::Plan plan{};
+        plan.control = true;
+        plan.fire = true;
+        plan.diagnostic_valid = true;
+        plan.command_target_yaw = static_cast<float>(yaw_deg * kRadPerDegree);
+        plan.command_target_yaw_vel = static_cast<float>(model_vel_deg_s * kRadPerDegree);
+        plan.command_target_yaw_reference_valid = true;
+        plan.pitch_solver_status = 0;
+        plan.planner_target_armor_id = armor_id;
+        const auto now = std::chrono::steady_clock::time_point{} +
+            std::chrono::milliseconds(elapsed_ms);
+        const auto_aim::PlannerState feedback{
+            yaw_deg * kRadPerDegree, model_vel_deg_s * kRadPerDegree, 0.0, 0.0};
+        planner.prepare_control_yaw(plan, 1, armor_id, feedback, now, nullptr, now);
+        return plan;
+    };
+
+    // 先在 0 号板稳定跟踪 5 帧，然后在近端折返瞬间切到 1 号板：
+    // 1 号板实际 raw_yaw 以 -65 deg/s 运动，而常速展开的 command_target_yaw_vel 仅 -35 deg/s。
+    // 融合同板实测速率后，settling 应在 <= 10 帧内退出而不是卡滞 25+ 帧。
+    for (int i = 0; i < 5; ++i) {
+        step(i * 11, -38.0 + i * 0.15, 15.0, 0);
+    }
+
+    int settling_frames = 0;
+    int exited_step = -1;
+    double raw_yaw_deg = -30.0;
+    for (int i = 0; i < 25; ++i) {
+        const auto plan = step((5 + i) * 11, raw_yaw_deg, -35.0, 1);
+        if (plan.tx_timeline_phase == 2) ++settling_frames;
+        if (exited_step < 0 && (plan.tx_timeline_phase == 0 || plan.tx_settling_exited)) {
+            exited_step = i;
+        }
+        if (exited_step >= 0 && i > exited_step) {
+            const double err_deg = std::abs(degrees(plan.tx_yaw) - raw_yaw_deg);
+            require(err_deg < 0.25 && plan.fire,
+                "post-settling direct tracking must stay locked and fireable without runaway");
+        }
+        raw_yaw_deg -= 65.0 * 0.011;
+    }
+    require(exited_step >= 0 && exited_step <= 10 && settling_frames <= 11,
+        "settling must converge within 10 frames even when raw target rate exceeds model velocity");
+}
 }  // namespace
 
 int main()
@@ -304,5 +507,8 @@ int main()
     test_offline_replay_variants();
     test_planner_solver_layout_modes();
     test_opposite_direction_and_legacy_config();
+    test_settling_velocity_gate_and_reversal_no_runaway();
+    test_fast_approaching_target_far_horizon_clamped();
+    test_settling_observed_velocity_eliminates_acceleration_lag();
     return 0;
 }

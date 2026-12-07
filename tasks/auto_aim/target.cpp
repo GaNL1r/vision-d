@@ -57,11 +57,17 @@ Eigen::Matrix3d rotation_from_ypr(const Eigen::Vector3d & ypr)
           Eigen::AngleAxisd(ypr[2], Eigen::Vector3d::UnitX())).toRotationMatrix();
 }
 
+Eigen::Vector4d points_to_uvl(const Eigen::Vector2d & top, const Eigen::Vector2d & bottom)
+{
+  const Eigen::Vector2d delta = top - bottom;
+  const Eigen::Vector2d center = 0.5 * (top + bottom);
+  return {std::atan2(delta.x(), delta.y()), center.x(), center.y(), delta.norm()};
+}
+
 Eigen::Vector4d points_to_uvl(const cv::Point2f & top, const cv::Point2f & bottom)
 {
-  const Eigen::Vector2d delta(top.x - bottom.x, top.y - bottom.y);
-  const Eigen::Vector2d center((top.x + bottom.x) / 2.0, (top.y + bottom.y) / 2.0);
-  return {std::atan2(delta.x(), delta.y()), center.x(), center.y(), delta.norm()};
+  return points_to_uvl(
+    Eigen::Vector2d(top.x, top.y), Eigen::Vector2d(bottom.x, bottom.y));
 }
 
 Eigen::VectorXd uvl_residual(
@@ -76,6 +82,9 @@ Eigen::VectorXd state_boxplus(
   const Eigen::VectorXd & state, const Eigen::VectorXd & delta)
 {
   Eigen::VectorXd result = state + delta;
+  if (delta[kRotX] == 0.0 && delta[kRotY] == 0.0 && delta[kRotZ] == 0.0) {
+    return result;
+  }
   const Eigen::Vector3d delta_rotation(delta[kRotX], delta[kRotY], delta[kRotZ]);
   const Eigen::Matrix3d rotation =
     so3_exp(rotation_vector(state)) * so3_exp(delta_rotation);
@@ -110,37 +119,51 @@ Eigen::VectorXd observation_boxminus(
   return result;
 }
 
+void predict_state_in_place(Eigen::VectorXd & state, double dt)
+{
+  state[kCx] += state[kVcx] * dt;
+  state[kCy] += state[kVcy] * dt;
+  state[kCz] += state[kVcz] * dt;
+  const double delta_yaw = state[kYawRate] * dt;
+  if (std::abs(delta_yaw) < 1e-12) return;
+  const double cos_yaw = std::cos(delta_yaw);
+  const double sin_yaw = std::sin(delta_yaw);
+  Eigen::Matrix3d delta_rotation;
+  delta_rotation << cos_yaw, -sin_yaw, 0.0,
+                    sin_yaw,  cos_yaw, 0.0,
+                    0.0,      0.0,     1.0;
+  const Eigen::Vector3d predicted_rotation = so3_log(
+    so3_exp(rotation_vector(state)) * delta_rotation);
+  state[kRotX] = predicted_rotation.x();
+  state[kRotY] = predicted_rotation.y();
+  state[kRotZ] = predicted_rotation.z();
+}
+
 Eigen::VectorXd predict_state(const Eigen::VectorXd & state, double dt)
 {
   Eigen::VectorXd result = state;
-  result[kCx] += state[kVcx] * dt;
-  result[kCy] += state[kVcy] * dt;
-  result[kCz] += state[kVcz] * dt;
-  const Eigen::Vector3d delta_rotation(0.0, 0.0, state[kYawRate] * dt);
-  const Eigen::Vector3d predicted_rotation = so3_log(
-    so3_exp(rotation_vector(state)) * so3_exp(delta_rotation));
-  result[kRotX] = predicted_rotation.x();
-  result[kRotY] = predicted_rotation.y();
-  result[kRotZ] = predicted_rotation.z();
+  predict_state_in_place(result, dt);
   return result;
 }
 
-Eigen::MatrixXd numerical_transition_jacobian(
+Eigen::MatrixXd analytical_transition_jacobian(
   const Eigen::VectorXd & state, double dt)
 {
-  Eigen::MatrixXd jacobian = Eigen::MatrixXd::Zero(state.size(), state.size());
-  const Eigen::VectorXd predicted = predict_state(state, dt);
-  constexpr double epsilon = 1e-6;
-  for (Eigen::Index column = 0; column < state.size(); ++column) {
-    Eigen::VectorXd delta = Eigen::VectorXd::Zero(state.size());
-    delta[column] = epsilon;
-    const Eigen::VectorXd plus = predict_state(state_boxplus(state, delta), dt);
-    delta[column] = -epsilon;
-    const Eigen::VectorXd minus = predict_state(state_boxplus(state, delta), dt);
-    jacobian.col(column) =
-      (state_boxminus(predicted, plus) - state_boxminus(predicted, minus)) /
-      (2.0 * epsilon);
-  }
+  // R' = R * exp([0,0,wz*dt]) 在右切空间误差坐标中满足：
+  // R' * exp(δφ') = R * exp(δφ) * R_z(wz*dt) => δφ' = R_z(wz*dt)^T * δφ + [0,0,dt]^T * δwz。
+  // 与中心差分数值雅可比在机器精度内一致，省去 26 次 SO(3) exp/log 扰动。
+  Eigen::MatrixXd jacobian = Eigen::MatrixXd::Identity(state.size(), state.size());
+  jacobian(kCx, kVcx) = dt;
+  jacobian(kCy, kVcy) = dt;
+  jacobian(kCz, kVcz) = dt;
+  const double theta = state[kYawRate] * dt;
+  const double cos_theta = std::cos(theta);
+  const double sin_theta = std::sin(theta);
+  jacobian(kRotX, kRotX) = cos_theta;
+  jacobian(kRotX, kRotY) = sin_theta;
+  jacobian(kRotY, kRotX) = -sin_theta;
+  jacobian(kRotY, kRotY) = cos_theta;
+  jacobian(kRotZ, kYawRate) = dt;
   return jacobian;
 }
 }  // namespace
@@ -243,6 +266,22 @@ void Target::predict(std::chrono::steady_clock::time_point t)
   t_ = t;
 }
 
+void Target::predict_state_only(std::chrono::steady_clock::time_point t)
+{
+  const double dt = tools::delta_time(t, t_);
+  predict_state_only(dt);
+  t_ = t;
+}
+
+void Target::predict_state_only(double dt)
+{
+  // Planner/Aimer 轨迹推演只读状态均值，无需构造 Q 或传播 13x13 协方差 P。
+  if (this->convergened() && this->name == ArmorName::outpost && std::abs(this->ekf_.x[7]) > 2) {
+    this->ekf_.x[7] = this->ekf_.x[7] > 0 ? 2.51 : -2.51;
+  }
+  predict_state_in_place(ekf_.x, dt);
+}
+
 void Target::predict(double dt)
 {
   // SO(3) 右乘状态需要在局部误差坐标中线性化，不能直接对旋转向量做 F*x。
@@ -280,8 +319,28 @@ void Target::predict(double dt)
   Eigen::MatrixXd Q = Eigen::MatrixXd::Zero(kStateSize, kStateSize);
   if (awakening_process_noise_enabled_) {
     const Eigen::Matrix3d car_rotation = so3_exp(rotation_vector(ekf_.x));
+    const Eigen::Vector3d scaled_q_xyz(
+      q_xyz_body_.x() * planar_q_scale_,
+      q_xyz_body_.y() * planar_q_scale_,
+      q_xyz_body_.z());
     const Eigen::Matrix3d q_acceleration =
-      car_rotation * q_xyz_body_.asDiagonal() * car_rotation.transpose();
+      car_rotation * scaled_q_xyz.asDiagonal() * car_rotation.transpose();
+    if (dt > 0.0) {
+      last_positive_predict_dt_s_ = std::clamp(dt, 0.001, 0.15);
+      if (planar_q_scale_ > 1.0) {
+        constexpr double kPlanarQDecayTauSeconds = 0.25;
+        planar_q_scale_ =
+          1.0 + (planar_q_scale_ - 1.0) * std::exp(-dt / kPlanarQDecayTauSeconds);
+        if (planar_q_scale_ < 1.001) planar_q_scale_ = 1.0;
+      }
+      // 仅在超过 50 ms 的丢帧空窗才额外衰减机动 EMA，避免正常帧率下削弱持续机动累积。
+      if (dt > 0.05) {
+        constexpr double kManeuverEmaGapDecayTauSeconds = 0.30;
+        const double ema_decay = std::exp(-(dt - 0.05) / kManeuverEmaGapDecayTauSeconds);
+        uvl_innovation_bias_ema_ *= ema_decay;
+        uvl_normalized_nis_ema_ *= ema_decay;
+      }
+    }
     constexpr std::array<Eigen::Index, 3> position_indices{kCx, kCy, kCz};
     constexpr std::array<Eigen::Index, 3> velocity_indices{kVcx, kVcy, kVcz};
     for (Eigen::Index row = 0; row < 3; ++row) {
@@ -336,38 +395,57 @@ void Target::predict(double dt)
   if (this->convergened() && this->name == ArmorName::outpost && std::abs(this->ekf_.x[7]) > 2)
     this->ekf_.x[7] = this->ekf_.x[7] > 0 ? 2.51 : -2.51;
 
-  const Eigen::MatrixXd F = numerical_transition_jacobian(ekf_.x, dt);
+  const Eigen::MatrixXd F = analytical_transition_jacobian(ekf_.x, dt);
   ekf_.predict(F, Q, f);
 }
 
-std::vector<ArmorMatch> Target::match_armors(const Armor & armor) const
+ArmorMatchPrior Target::prepare_armor_match_prior(int id) const
 {
-  std::vector<ArmorMatch> matches;
-  const std::vector<Eigen::Vector4d> & xyza_list = armor_xyza_list();
+  ArmorMatchPrior prior;
+  if (id < 0 || id >= armor_num_) return prior;
+  prior.id = id;
+  prior.xyza = armor_xyza(id);
+  prior.ypd = tools::xyz2ypd(prior.xyza.head<3>());
+  prior.expected_measurement = h_measurement(ekf_.x, id);
+  const Eigen::MatrixXd H = h_jacobian(ekf_.x, id);
+  prior.innovation_prior_covariance = H * ekf_.P * H.transpose();
+  prior.valid = prior.expected_measurement.allFinite() &&
+    prior.innovation_prior_covariance.allFinite();
+  return prior;
+}
+
+ArmorMatch Target::match_armor_with_prior(
+  const Armor & armor, const ArmorMatchPrior & prior) const
+{
+  if (!prior.valid) return {};
   const auto R = measurement_noise(armor);
   Eigen::VectorXd z(kMeasurementSize);
   z.head<3>() = armor.ypd_in_world;
   z.tail<3>() = so3_log(rotation_from_ypr(armor.ypr_in_world));
 
+  const double angle_error =
+    std::abs(tools::limit_rad(armor.ypr_in_world[0] - prior.xyza[3])) +
+    std::abs(tools::limit_rad(armor.ypd_in_world[0] - prior.ypd[0]));
+  const Eigen::VectorXd innovation = observation_boxminus(prior.expected_measurement, z);
+  const Eigen::Matrix<double, kMeasurementSize, kMeasurementSize> S =
+    prior.innovation_prior_covariance + R;
+  Eigen::LDLT<Eigen::Matrix<double, kMeasurementSize, kMeasurementSize>> ldlt(S);
+  if (ldlt.info() != Eigen::Success) return {};
+
+  const double squared_distance = innovation.dot(ldlt.solve(innovation));
+  if (!std::isfinite(squared_distance) || squared_distance < 0.0) return {};
+  return {prior.id, angle_error, std::sqrt(squared_distance), true};
+}
+
+std::vector<ArmorMatch> Target::match_armors(const Armor & armor) const
+{
+  std::vector<ArmorMatch> matches;
+  matches.reserve(static_cast<std::size_t>(armor_num_));
   for (int i = 0; i < armor_num_; i++) {
-    const auto & xyza = xyza_list[i];
-    Eigen::Vector3d ypd = tools::xyz2ypd(xyza.head(3));
-    auto angle_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])) +
-                       std::abs(tools::limit_rad(armor.ypd_in_world[0] - ypd[0]));
-    const Eigen::VectorXd innovation =
-      observation_boxminus(h_measurement(ekf_.x, i), z);
-    const auto H = h_jacobian(ekf_.x, i);
-    const Eigen::MatrixXd S = H * ekf_.P * H.transpose() + R;
-    Eigen::LDLT<Eigen::MatrixXd> ldlt(S);
-    if (ldlt.info() != Eigen::Success) continue;
-
-    const auto squared_distance = innovation.dot(ldlt.solve(innovation));
-    if (!std::isfinite(squared_distance) || squared_distance < 0.0) continue;
-    const auto mahalanobis_distance = std::sqrt(squared_distance);
-
-    matches.push_back({i, angle_error, mahalanobis_distance, true});
+    const auto prior = prepare_armor_match_prior(i);
+    const auto match = match_armor_with_prior(armor, prior);
+    if (match.valid) matches.push_back(match);
   }
-
   return matches;
 }
 
@@ -506,8 +584,6 @@ bool Target::update_uvl_bars(
   included_factors.reserve(observations.size());
   for (const auto & observation : observations) {
     const int id = observation.armor_id;
-    const int top_index = observation.is_left ? 0 : 1;
-    const int bottom_index = observation.is_left ? 3 : 2;
     const auto & top = observation.top;
     const auto & bottom = observation.bottom;
     const double pixel_length = cv::norm(top - bottom);
@@ -529,49 +605,138 @@ bool Target::update_uvl_bars(
       sigma_px * sigma_px / 2.0,
       sigma_length * sigma_length / 2.0;
 
-    const auto project_uvl = [this, &solver, id, top_index, bottom_index](
-        const Eigen::VectorXd & state) {
-        const auto image_points = solver.reproject_armor_pose(
-          h_armor_xyz(state, id), h_armor_rotation_matrix(state, id), armor_type);
-        if (image_points.size() != 4) {
-          throw std::runtime_error("Armor projection did not return four image corners");
-        }
-        return Eigen::VectorXd(points_to_uvl(
-          image_points[static_cast<std::size_t>(top_index)],
-          image_points[static_cast<std::size_t>(bottom_index)]));
+    const bool is_left = observation.is_left;
+    const double local_yaw = id * 2.0 * CV_PI / armor_num_;
+    const double cos_local_yaw = std::cos(local_yaw);
+    const double sin_local_yaw = std::sin(local_yaw);
+    const bool use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
+    Eigen::Matrix3d local_z_rot;
+    local_z_rot << cos_local_yaw, -sin_local_yaw, 0.0,
+                   sin_local_yaw,  cos_local_yaw, 0.0,
+                   0.0,            0.0,           1.0;
+    const Eigen::Matrix3d local_rotation = local_z_rot * armor_mount_rotation(name);
+    const auto current_armor_type = armor_type;
+
+    const auto project_pose = [&solver, current_armor_type, is_left](
+        const Eigen::Vector3d & xyz, const Eigen::Matrix3d & armor_rot) -> Eigen::Vector4d {
+        const auto [top_px, bottom_px] = solver.reproject_armor_bar_pose(
+          xyz, armor_rot, current_armor_type, is_left);
+        return points_to_uvl(top_px, bottom_px);
       };
-    factor.predict = project_uvl;
-    factor.residual = uvl_residual;
-    factor.jacobian = [this, project_uvl](const Eigen::VectorXd & state) {
-        Eigen::MatrixXd jacobian(4, kStateSize);
-        const Eigen::VectorXd nominal = project_uvl(state);
+
+    const auto eval_predict = [project_pose, cos_local_yaw, sin_local_yaw, use_l_h, local_rotation](
+        const Eigen::VectorXd & state) -> Eigen::VectorXd {
+        const Eigen::Matrix3d car_rot = so3_exp(rotation_vector(state));
+        const double radius = use_l_h ? state[kRadius] + state[kRadiusDelta] : state[kRadius];
+        const double local_z = use_l_h ? state[kHeightDelta] : 0.0;
+        const Eigen::Vector3d local_pos(
+          -radius * cos_local_yaw, -radius * sin_local_yaw, local_z);
+        const Eigen::Vector3d xyz =
+          Eigen::Vector3d(state[kCx], state[kCy], state[kCz]) + car_rot * local_pos;
+        return Eigen::VectorXd(project_pose(xyz, car_rot * local_rotation));
+      };
+
+    const auto eval_jacobian = [project_pose, cos_local_yaw, sin_local_yaw, use_l_h, local_rotation](
+        const Eigen::VectorXd & state) -> Eigen::MatrixXd {
+        // 速度列（vx,vy,vz,wz）及偶数板的 (l,h) 列对单帧静态投影偏导恒为零；
+        // 仅对有效几何/姿态列求中心差分，并复用名义旋转矩阵避免重复 SO(3) exp/log。
+        Eigen::MatrixXd jacobian = Eigen::MatrixXd::Zero(4, kStateSize);
+        const Eigen::Matrix3d car_rot = so3_exp(rotation_vector(state));
+        const Eigen::Vector3d center(state[kCx], state[kCy], state[kCz]);
+        const double radius = use_l_h ? state[kRadius] + state[kRadiusDelta] : state[kRadius];
+        const double local_z = use_l_h ? state[kHeightDelta] : 0.0;
+        const Eigen::Vector3d local_pos(
+          -radius * cos_local_yaw, -radius * sin_local_yaw, local_z);
+        const Eigen::Vector3d nominal_xyz = center + car_rot * local_pos;
+        const Eigen::Matrix3d nominal_armor_rot = car_rot * local_rotation;
+        const Eigen::Vector4d nominal = project_pose(nominal_xyz, nominal_armor_rot);
+
         constexpr double epsilon = 1e-6;
-        for (Eigen::Index column = 0; column < kStateSize; ++column) {
-          Eigen::VectorXd delta = Eigen::VectorXd::Zero(kStateSize);
-          delta[column] = epsilon;
-          const Eigen::VectorXd plus = project_uvl(state_boxplus(state, delta));
-          delta[column] = -epsilon;
-          const Eigen::VectorXd minus = project_uvl(state_boxplus(state, delta));
-          jacobian.col(column) =
-            (uvl_residual(nominal, plus) - uvl_residual(nominal, minus)) /
-            (2.0 * epsilon);
+        constexpr double inv_two_epsilon = 0.5 / epsilon;
+        const auto assign_column = [&](
+            Eigen::Index column, const Eigen::Vector4d & plus, const Eigen::Vector4d & minus) {
+          Eigen::Vector4d diff_plus = plus - nominal;
+          diff_plus[0] = tools::limit_rad(diff_plus[0]);
+          Eigen::Vector4d diff_minus = minus - nominal;
+          diff_minus[0] = tools::limit_rad(diff_minus[0]);
+          jacobian.col(column) = (diff_plus - diff_minus) * inv_two_epsilon;
+        };
+
+        // 中心平移列：旋转不变。
+        constexpr std::array<Eigen::Index, 3> center_cols{kCx, kCy, kCz};
+        for (int axis = 0; axis < 3; ++axis) {
+          Eigen::Vector3d xyz_plus = nominal_xyz;
+          Eigen::Vector3d xyz_minus = nominal_xyz;
+          xyz_plus[axis] += epsilon;
+          xyz_minus[axis] -= epsilon;
+          assign_column(
+            center_cols[static_cast<std::size_t>(axis)],
+            project_pose(xyz_plus, nominal_armor_rot),
+            project_pose(xyz_minus, nominal_armor_rot));
         }
+
+        // 半径与高度列：偶数板仅依赖 r，奇数板 r 与 l 偏导恒相等。
+        const Eigen::Vector3d dr_world =
+          car_rot * Eigen::Vector3d(-epsilon * cos_local_yaw, -epsilon * sin_local_yaw, 0.0);
+        assign_column(
+          kRadius,
+          project_pose(nominal_xyz + dr_world, nominal_armor_rot),
+          project_pose(nominal_xyz - dr_world, nominal_armor_rot));
+        if (use_l_h) {
+          jacobian.col(kRadiusDelta) = jacobian.col(kRadius);
+          const Eigen::Vector3d dh_world = car_rot * Eigen::Vector3d(0.0, 0.0, epsilon);
+          assign_column(
+            kHeightDelta,
+            project_pose(nominal_xyz + dh_world, nominal_armor_rot),
+            project_pose(nominal_xyz - dh_world, nominal_armor_rot));
+        }
+
+        // SO(3) 右乘扰动列：直接构造 car_rot * exp(±eps * e_axis)。
+        const double cos_eps = std::cos(epsilon);
+        const double sin_eps = std::sin(epsilon);
+        const auto assign_rotation_column = [&](
+            Eigen::Index column, const Eigen::Matrix3d & dR_plus, const Eigen::Matrix3d & dR_minus) {
+          const Eigen::Matrix3d R_plus = car_rot * dR_plus;
+          const Eigen::Matrix3d R_minus = car_rot * dR_minus;
+          assign_column(
+            column,
+            project_pose(center + R_plus * local_pos, R_plus * local_rotation),
+            project_pose(center + R_minus * local_pos, R_minus * local_rotation));
+        };
+        Eigen::Matrix3d rx_p, rx_m, ry_p, ry_m, rz_p, rz_m;
+        rx_p << 1.0, 0.0, 0.0,  0.0, cos_eps, -sin_eps,  0.0, sin_eps, cos_eps;
+        rx_m << 1.0, 0.0, 0.0,  0.0, cos_eps,  sin_eps,  0.0, -sin_eps, cos_eps;
+        ry_p << cos_eps, 0.0, sin_eps,  0.0, 1.0, 0.0,  -sin_eps, 0.0, cos_eps;
+        ry_m << cos_eps, 0.0, -sin_eps,  0.0, 1.0, 0.0,  sin_eps, 0.0, cos_eps;
+        rz_p << cos_eps, -sin_eps, 0.0,  sin_eps, cos_eps, 0.0,  0.0, 0.0, 1.0;
+        rz_m << cos_eps,  sin_eps, 0.0,  -sin_eps, cos_eps, 0.0,  0.0, 0.0, 1.0;
+        assign_rotation_column(kRotX, rx_p, rx_m);
+        assign_rotation_column(kRotY, ry_p, ry_m);
+        assign_rotation_column(kRotZ, rz_p, rz_m);
         return jacobian;
       };
+
+    factor.residual = uvl_residual;
     UVLFactorTrace factor_trace;
     factor_trace.armor_id = id;
     factor_trace.is_left = observation.is_left;
     factor_trace.independent = observation.independent;
     const bool needs_nis = update_trace != nullptr ||
       (observation.independent && independent_factor_nis_gate > 0.0);
+    bool has_cached_prior = false;
+    Eigen::VectorXd cached_prior_predicted;
+    Eigen::MatrixXd cached_prior_jacobian;
     if (needs_nis) {
       try {
-        // NIS 固定使用本帧更新前先验和原始 R，门控与日志因此采用同一统计量。
-        const Eigen::VectorXd predicted = factor.predict(prior_ekf.x);
-        const Eigen::VectorXd innovation = factor.residual(predicted, factor.z);
-        const Eigen::MatrixXd H = factor.jacobian(prior_ekf.x);
-        const Eigen::MatrixXd S = H * prior_ekf.P * H.transpose() + factor.R;
-        if (predicted.allFinite() && innovation.allFinite() && H.allFinite() && S.allFinite()) {
+        // NIS 固定使用本帧更新前先验和原始 R，门控与日志因此采用同一统计量；
+        // 同时缓存先验预测与雅可比，供 ESEKF 首轮迭代直接复用。
+        cached_prior_predicted = eval_predict(prior_ekf.x);
+        const Eigen::VectorXd innovation = factor.residual(cached_prior_predicted, factor.z);
+        cached_prior_jacobian = eval_jacobian(prior_ekf.x);
+        has_cached_prior = cached_prior_predicted.allFinite() && cached_prior_jacobian.allFinite();
+        const Eigen::MatrixXd S =
+          cached_prior_jacobian * prior_ekf.P * cached_prior_jacobian.transpose() + factor.R;
+        if (has_cached_prior && innovation.allFinite() && S.allFinite()) {
           const Eigen::LDLT<Eigen::MatrixXd> ldlt(S);
           if (ldlt.info() == Eigen::Success && ldlt.isPositive()) {
             const double nis = innovation.dot(ldlt.solve(innovation));
@@ -588,6 +753,23 @@ bool Target::update_uvl_bars(
       } catch (const std::exception &) {
         // 投影或雅可比诊断失败时保留因子，不能因门控计算失败静默丢观测。
       }
+    }
+    if (has_cached_prior) {
+      factor.predict = [eval_predict, prior_x = prior_ekf.x,
+                        cached = std::move(cached_prior_predicted)](
+          const Eigen::VectorXd & state) -> Eigen::VectorXd {
+        if (state == prior_x) return cached;
+        return eval_predict(state);
+      };
+      factor.jacobian = [eval_jacobian, prior_x = prior_ekf.x,
+                         cached = std::move(cached_prior_jacobian)](
+          const Eigen::VectorXd & state) -> Eigen::MatrixXd {
+        if (state == prior_x) return cached;
+        return eval_jacobian(state);
+      };
+    } else {
+      factor.predict = eval_predict;
+      factor.jacobian = eval_jacobian;
     }
     const bool rejected_by_nis_gate = observation.independent &&
       independent_factor_nis_gate > 0.0 && factor_trace.valid &&
@@ -632,6 +814,98 @@ bool Target::update_uvl_bars(
         : (geometry_limit_exceeded ? "geometry_limit" : "nonfinite_posterior");
     }
     return false;
+  }
+
+  // 持续机动自适应水平过程噪声（Fading-Memory Q）：
+  // 静止或匀速小陀螺的像素残差呈零均值白噪声，仅偶发单帧跳变；而往返折返等高加速度机动会产生
+  // 连续多帧同向的 (u, v, L, width) 残差偏置或持续高先验 NIS。其中左右灯条水平宽度残差
+  // (res_u_right - res_u_left) 对远端径向深度变化灵敏度比单灯条长度高 ~2.5 倍，可提前捕捉远端折返。
+  const bool has_full_armor_factor = std::any_of(
+    observations.begin(), observations.end(),
+    [](const UVLBarObservation & obs) { return !obs.independent; });
+  if (awakening_process_noise_enabled_ && has_full_armor_factor && update_count_ >= 5) {
+    double length_sum = 0.0;
+    int full_bar_count = 0;
+    // 记录同一块整板已纳入更新的左右灯条在 ekf_.last_innovation 中的索引，提取水平宽度残差。
+    std::vector<std::tuple<int, bool, Eigen::Index>> included_full_bars;
+    Eigen::Index factor_cursor = 0;
+    for (std::size_t idx = 0; idx < observations.size() && idx < included_factors.size(); ++idx) {
+      if (!included_factors[idx]) continue;
+      const auto & obs = observations[idx];
+      if (!obs.independent) {
+        length_sum += cv::norm(obs.top - obs.bottom);
+        ++full_bar_count;
+        included_full_bars.emplace_back(obs.armor_id, obs.is_left, factor_cursor);
+      }
+      ++factor_cursor;
+    }
+    double width_res_sum = 0.0;
+    int width_pair_count = 0;
+    for (std::size_t a = 0; a < included_full_bars.size(); ++a) {
+      const auto [id_a, is_left_a, idx_a] = included_full_bars[a];
+      if (!is_left_a) continue;
+      for (std::size_t b = 0; b < included_full_bars.size(); ++b) {
+        const auto [id_b, is_left_b, idx_b] = included_full_bars[b];
+        if (id_b == id_a && !is_left_b &&
+            4 * idx_a + 1 < ekf_.last_innovation.size() &&
+            4 * idx_b + 1 < ekf_.last_innovation.size()) {
+          width_res_sum += ekf_.last_innovation[4 * idx_b + 1] -
+            ekf_.last_innovation[4 * idx_a + 1];
+          ++width_pair_count;
+          break;
+        }
+      }
+    }
+    const double mean_length = full_bar_count > 0 ? length_sum / full_bar_count : 0.0;
+    const double mean_width_res = width_pair_count > 0 ? width_res_sum / width_pair_count : 0.0;
+    const auto nis_it = ekf_.data.find("nis_prior_joint");
+    if (mean_length > 1e-3 && nis_it != ekf_.data.end() &&
+        std::isfinite(nis_it->second) && nis_it->second >= 0.0) {
+      const double dof = static_cast<double>(factors.size() * 4);
+      const double approx =
+        1.0 - 2.0 / (9.0 * dof) + 1.6448536269514722 * std::sqrt(2.0 / (9.0 * dof));
+      const double chi2_95 = dof * approx * approx * approx;
+      const double inv_sqrt2 = 0.7071067811865475;
+      const double sigma_px =
+        std::max(1e-3, uvl_sigma_px_by_length_ratio_ * mean_length * inv_sqrt2);
+      const double sigma_len =
+        std::max(1e-3, uvl_sigma_length_by_length_ratio_ * mean_length * inv_sqrt2);
+      const double sigma_width =
+        std::max(1e-3, uvl_sigma_px_by_length_ratio_ * mean_length);  // sqrt(2) * sigma_px
+      const auto read_data = [this](const char * key) -> double {
+        const auto it = ekf_.data.find(key);
+        return (it != ekf_.data.end() && std::isfinite(it->second)) ? it->second : 0.0;
+      };
+      const Eigen::Vector4d standardized_residual(
+        std::clamp(read_data("residual_uvl_center_u") / sigma_px, -3.0, 3.0),
+        std::clamp(read_data("residual_uvl_center_v") / sigma_px, -3.0, 3.0),
+        std::clamp(read_data("residual_uvl_length") / sigma_len, -3.0, 3.0),
+        std::clamp(mean_width_res / sigma_width, -3.0, 3.0));
+      const double normalized_nis = chi2_95 > 0.0
+        ? std::clamp(nis_it->second / chi2_95, 0.0, 5.0) : 0.0;
+      // 按时间常数 40 ms 计算 dt-aware 衰减系数，使 60/90 Hz 仿真与 150 Hz 真机具有一致的抗噪时间窗。
+      constexpr double kManeuverEmaTauSeconds = 0.04;
+      const double ema_alpha =
+        1.0 - std::exp(-std::clamp(last_positive_predict_dt_s_, 0.001, 0.15) /
+                       kManeuverEmaTauSeconds);
+      uvl_innovation_bias_ema_ =
+        (1.0 - ema_alpha) * uvl_innovation_bias_ema_ +
+        ema_alpha * standardized_residual;
+      uvl_normalized_nis_ema_ =
+        (1.0 - ema_alpha) * uvl_normalized_nis_ema_ +
+        ema_alpha * normalized_nis;
+
+      constexpr double kManeuverGate = 1.00;
+      constexpr double kMaxPlanarQScale = 40.0;
+      const double severity = std::max(
+        uvl_innovation_bias_ema_.norm(), uvl_normalized_nis_ema_);
+      if (severity > kManeuverGate) {
+        const double excess = severity / kManeuverGate - 1.0;
+        const double target_scale = std::clamp(
+          1.0 + 40.0 * excess, 1.0, kMaxPlanarQScale);
+        planar_q_scale_ = std::max(planar_q_scale_, target_scale);
+      }
+    }
   }
 
   if (update_trace != nullptr) {
@@ -988,14 +1262,52 @@ Eigen::Matrix3d Target::armor_rotation_matrix(int id) const
     return h_armor_rotation_matrix(ekf_.x, id);
 }
 
+Eigen::Vector4d Target::armor_xyza(int id) const
+{
+  if (id < 0 || id >= armor_num_) throw std::out_of_range("Invalid armor id");
+  const Eigen::Matrix3d car_rotation = so3_exp(rotation_vector(ekf_.x));
+  const double local_yaw = id * 2.0 * CV_PI / armor_num_;
+  const double cos_yaw = std::cos(local_yaw);
+  const double sin_yaw = std::sin(local_yaw);
+  const bool use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
+  const double radius = use_l_h ? ekf_.x[8] + ekf_.x[9] : ekf_.x[8];
+  const double local_z = use_l_h ? ekf_.x[10] : 0.0;
+  const Eigen::Vector3d xyz =
+    Eigen::Vector3d(ekf_.x[0], ekf_.x[2], ekf_.x[4]) +
+    car_rotation * Eigen::Vector3d(-radius * cos_yaw, -radius * sin_yaw, local_z);
+  Eigen::Matrix3d local_z_rot;
+  local_z_rot << cos_yaw, -sin_yaw, 0.0,
+                 sin_yaw,  cos_yaw, 0.0,
+                 0.0,      0.0,     1.0;
+  const Eigen::Matrix3d armor_rotation = car_rotation * (local_z_rot * armor_mount_rotation(name));
+  const double yaw = tools::eulers(armor_rotation, 2, 1, 0)[0];
+  return {xyz[0], xyz[1], xyz[2], yaw};
+}
+
 std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 {
   std::vector<Eigen::Vector4d> _armor_xyza_list;
+  _armor_xyza_list.reserve(static_cast<std::size_t>(armor_num_));
+  const Eigen::Matrix3d car_rotation = so3_exp(rotation_vector(ekf_.x));
+  const Eigen::Vector3d center(ekf_.x[0], ekf_.x[2], ekf_.x[4]);
+  const Eigen::Matrix3d mount_rotation = armor_mount_rotation(name);
+  const double step_yaw = 2.0 * CV_PI / armor_num_;
 
   for (int i = 0; i < armor_num_; i++) {
-    Eigen::Vector3d xyz = h_armor_xyz(ekf_.x, i);//计算出装甲板中心的坐标（考虑长短轴）
-    const double yaw = tools::eulers(
-      so3_exp(h_armor_rotation_vector(ekf_.x, i)), 2, 1, 0)[0];
+    const double local_yaw = i * step_yaw;
+    const double cos_yaw = std::cos(local_yaw);
+    const double sin_yaw = std::sin(local_yaw);
+    const bool use_l_h = (armor_num_ == 4) && (i == 1 || i == 3);
+    const double radius = use_l_h ? ekf_.x[8] + ekf_.x[9] : ekf_.x[8];
+    const double local_z = use_l_h ? ekf_.x[10] : 0.0;
+    const Eigen::Vector3d xyz =
+      center + car_rotation * Eigen::Vector3d(-radius * cos_yaw, -radius * sin_yaw, local_z);
+    Eigen::Matrix3d local_z_rot;
+    local_z_rot << cos_yaw, -sin_yaw, 0.0,
+                   sin_yaw,  cos_yaw, 0.0,
+                   0.0,      0.0,     1.0;
+    const Eigen::Matrix3d armor_rotation = car_rotation * (local_z_rot * mount_rotation);
+    const double yaw = tools::eulers(armor_rotation, 2, 1, 0)[0];
     _armor_xyza_list.push_back({xyz[0], xyz[1], xyz[2], yaw});
   }
   return _armor_xyza_list;//返回装甲板中心坐标
@@ -1062,19 +1374,78 @@ Eigen::VectorXd Target::h_measurement(const Eigen::VectorXd & x, int id) const
 
 Eigen::MatrixXd Target::h_jacobian(const Eigen::VectorXd & x, int id) const
 {
-  Eigen::MatrixXd jacobian(kMeasurementSize, kStateSize);
-  const Eigen::VectorXd expected = h_measurement(x, id);
+  // 速度列恒为零；姿态残差对旋转列的右切雅可比解析等于 local_rotation^T，
+  // 仅对有效列的球坐标 ypd 求中心差分，消除循环内的 SO(3) exp/log 往返。
+  Eigen::MatrixXd jacobian = Eigen::MatrixXd::Zero(kMeasurementSize, kStateSize);
+  const Eigen::Matrix3d car_rot = so3_exp(rotation_vector(x));
+  const Eigen::Vector3d center(x[kCx], x[kCy], x[kCz]);
+  const double local_yaw = id * 2.0 * CV_PI / armor_num_;
+  const double cos_yaw = std::cos(local_yaw);
+  const double sin_yaw = std::sin(local_yaw);
+  const bool use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
+  const double radius = use_l_h ? x[kRadius] + x[kRadiusDelta] : x[kRadius];
+  const double local_z = use_l_h ? x[kHeightDelta] : 0.0;
+  const Eigen::Vector3d local_pos(-radius * cos_yaw, -radius * sin_yaw, local_z);
+  const Eigen::Vector3d nominal_xyz = center + car_rot * local_pos;
+  const Eigen::Vector3d nominal_ypd = tools::xyz2ypd(nominal_xyz);
+  Eigen::Matrix3d local_z_rot;
+  local_z_rot << cos_yaw, -sin_yaw, 0.0,
+                 sin_yaw,  cos_yaw, 0.0,
+                 0.0,      0.0,     1.0;
+  const Eigen::Matrix3d local_rotation = local_z_rot * armor_mount_rotation(name);
+
   constexpr double epsilon = 1e-6;
-  for (Eigen::Index column = 0; column < kStateSize; ++column) {
-    Eigen::VectorXd delta = Eigen::VectorXd::Zero(kStateSize);
-    delta[column] = epsilon;
-    const Eigen::VectorXd plus = h_measurement(state_boxplus(x, delta), id);
-    delta[column] = -epsilon;
-    const Eigen::VectorXd minus = h_measurement(state_boxplus(x, delta), id);
-    jacobian.col(column) =
-      (observation_boxminus(expected, plus) - observation_boxminus(expected, minus)) /
-      (2.0 * epsilon);
+  constexpr double inv_two_epsilon = 0.5 / epsilon;
+  const auto ypd_diff = [&](const Eigen::Vector3d & xyz_plus, const Eigen::Vector3d & xyz_minus) {
+    Eigen::Vector3d dp = tools::xyz2ypd(xyz_plus) - nominal_ypd;
+    dp[0] = tools::limit_rad(dp[0]);
+    dp[1] = tools::limit_rad(dp[1]);
+    Eigen::Vector3d dm = tools::xyz2ypd(xyz_minus) - nominal_ypd;
+    dm[0] = tools::limit_rad(dm[0]);
+    dm[1] = tools::limit_rad(dm[1]);
+    return Eigen::Vector3d((dp - dm) * inv_two_epsilon);
+  };
+
+  constexpr std::array<Eigen::Index, 3> center_cols{kCx, kCy, kCz};
+  for (int axis = 0; axis < 3; ++axis) {
+    Eigen::Vector3d xyz_plus = nominal_xyz;
+    Eigen::Vector3d xyz_minus = nominal_xyz;
+    xyz_plus[axis] += epsilon;
+    xyz_minus[axis] -= epsilon;
+    jacobian.block<3, 1>(0, center_cols[static_cast<std::size_t>(axis)]) =
+      ypd_diff(xyz_plus, xyz_minus);
   }
+
+  const Eigen::Vector3d dr_world =
+    car_rot * Eigen::Vector3d(-epsilon * cos_yaw, -epsilon * sin_yaw, 0.0);
+  jacobian.block<3, 1>(0, kRadius) = ypd_diff(nominal_xyz + dr_world, nominal_xyz - dr_world);
+  if (use_l_h) {
+    jacobian.block<3, 1>(0, kRadiusDelta) = jacobian.block<3, 1>(0, kRadius);
+    const Eigen::Vector3d dh_world = car_rot * Eigen::Vector3d(0.0, 0.0, epsilon);
+    jacobian.block<3, 1>(0, kHeightDelta) = ypd_diff(nominal_xyz + dh_world, nominal_xyz - dh_world);
+  }
+
+  const double cos_eps = std::cos(epsilon);
+  const double sin_eps = std::sin(epsilon);
+  Eigen::Matrix3d rx_p, rx_m, ry_p, ry_m, rz_p, rz_m;
+  rx_p << 1.0, 0.0, 0.0,  0.0, cos_eps, -sin_eps,  0.0, sin_eps, cos_eps;
+  rx_m << 1.0, 0.0, 0.0,  0.0, cos_eps,  sin_eps,  0.0, -sin_eps, cos_eps;
+  ry_p << cos_eps, 0.0, sin_eps,  0.0, 1.0, 0.0,  -sin_eps, 0.0, cos_eps;
+  ry_m << cos_eps, 0.0, -sin_eps,  0.0, 1.0, 0.0,  sin_eps, 0.0, cos_eps;
+  rz_p << cos_eps, -sin_eps, 0.0,  sin_eps, cos_eps, 0.0,  0.0, 0.0, 1.0;
+  rz_m << cos_eps,  sin_eps, 0.0,  -sin_eps, cos_eps, 0.0,  0.0, 0.0, 1.0;
+  jacobian.block<3, 1>(0, kRotX) =
+    ypd_diff(center + (car_rot * rx_p) * local_pos, center + (car_rot * rx_m) * local_pos);
+  jacobian.block<3, 1>(0, kRotY) =
+    ypd_diff(center + (car_rot * ry_p) * local_pos, center + (car_rot * ry_m) * local_pos);
+  jacobian.block<3, 1>(0, kRotZ) =
+    ypd_diff(center + (car_rot * rz_p) * local_pos, center + (car_rot * rz_m) * local_pos);
+
+  // R_armor(x ⊞ δφ) = R_car * exp(δφ) * R_local = R_armor * exp(R_local^T * δφ)。
+  const Eigen::Matrix3d local_rotation_T = local_rotation.transpose();
+  jacobian.block<3, 1>(3, kRotX) = local_rotation_T.col(0);
+  jacobian.block<3, 1>(3, kRotY) = local_rotation_T.col(1);
+  jacobian.block<3, 1>(3, kRotZ) = local_rotation_T.col(2);
   return jacobian;
 }
 

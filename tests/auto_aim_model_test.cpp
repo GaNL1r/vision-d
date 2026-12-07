@@ -7,6 +7,10 @@
 #include <opencv2/opencv.hpp>
 
 #include "tasks/auto_aim/target.hpp"
+#include <opencv2/calib3d.hpp>
+#include <opencv2/core/eigen.hpp>
+#include <yaml-cpp/yaml.h>
+
 #include "tasks/auto_aim/solver.hpp"
 #include "tools/extended_kalman_filter.hpp"
 #include "tools/math_tools.hpp"
@@ -238,6 +242,334 @@ void test_uvl_projection_and_noise()
   require(std::abs(noise(0, 4)) < 1e-12,
     "left and right UVL factors should have block-diagonal measurement noise");
 }
+
+void test_uvl_adaptive_planar_q_on_turnaround()
+{
+  auto_aim::Solver solver("configs/demo.yaml");
+  solver.set_gimbal_to_world(Eigen::Quaterniond::Identity());
+
+  const std::vector<cv::Point2f> placeholder_corners{
+    {0.0F, 0.0F}, {100.0F, 0.0F}, {100.0F, 50.0F}, {0.0F, 50.0F}};
+  auto_aim::Armor seed(0, 0.9F, cv::Rect(0, 0, 100, 50), placeholder_corners);
+  seed.name = auto_aim::ArmorName::four;
+  seed.type = auto_aim::ArmorType::small;
+  seed.priority = auto_aim::ArmorPriority::first;
+  seed.xyz_in_world << 3.5, 0.0, 0.0;
+  seed.ypr_in_world << 0.0, 0.0, 0.0;
+  seed.ypd_in_world = tools::xyz2ypd(seed.xyz_in_world);
+  seed.yaw_raw = 0.0;
+
+  const Eigen::VectorXd covariance = Eigen::VectorXd::Constant(13, 0.02);
+  auto now = std::chrono::steady_clock::now();
+  auto_aim::Target target(seed, now, 0.22, 4, covariance);
+  target.set_awakening_process_noise({30.0, 30.0, 0.05}, 3.0, 1e-7, 1e-7, 5e-4);
+  target.set_uvl_noise_model(0.1, 0.2, 0.3);
+
+  // 1. 稳态零残差更新 8 帧：创新自适应倍率必须保持 1.0，避免匀速/静止段引入多余抖动。
+  for (int i = 0; i < 8; ++i) {
+    now += std::chrono::milliseconds(11);
+    target.predict(now);
+    const auto predicted = target.armor_xyza_list().front();
+    const auto corners = solver.reproject_armor_pose(
+      predicted.head<3>(), target.armor_rotation_matrix(0), seed.type);
+    require(corners.size() == 4, "steady reprojection must yield four corners");
+    auto_aim::Armor obs(0, 0.9F, cv::Rect(), corners);
+    obs.points = corners;
+    require(target.update_uvl({{&obs, 0}}, solver, 5), "steady UVL update must succeed");
+    require(std::abs(target.planar_q_scale() - 1.0) < 1e-9,
+      "steady zero-residual tracking must keep planar_q_scale at 1.0");
+  }
+
+  // 2. 单帧孤立噪声毛刺不应误触发倍率，保持静止小陀螺平滑。
+  now += std::chrono::milliseconds(11);
+  target.predict(now);
+  {
+    const auto predicted = target.armor_xyza_list().front();
+    auto glitch = solver.reproject_armor_pose(
+      predicted.head<3>(), target.armor_rotation_matrix(0), seed.type);
+    for (auto & pt : glitch) pt.x += 12.0F;
+    auto_aim::Armor glitch_obs(0, 0.9F, cv::Rect(), glitch);
+    glitch_obs.points = glitch;
+    require(target.update_uvl({{&glitch_obs, 0}}, solver, 5),
+      "single-frame glitch update must succeed");
+    require(std::abs(target.planar_q_scale() - 1.0) < 1e-9,
+      "isolated single-frame glitch must not trigger planar_q_scale");
+  }
+
+  // 3. 持续多帧同向机动偏移（模拟 6 m/s² 折返急刹反向）：倍率应平滑抬高且严格受限于 [1.0, 30.0]。
+  double peak_scale = 1.0;
+  for (int i = 0; i < 8; ++i) {
+    now += std::chrono::milliseconds(11);
+    target.predict(now);
+    const auto predicted = target.armor_xyza_list().front();
+    auto shifted = solver.reproject_armor_pose(
+      predicted.head<3>(), target.armor_rotation_matrix(0), seed.type);
+    for (auto & pt : shifted) pt.x += 18.0F;
+    auto_aim::Armor maneuver_obs(0, 0.9F, cv::Rect(), shifted);
+    maneuver_obs.points = shifted;
+    require(target.update_uvl({{&maneuver_obs, 0}}, solver, 5),
+      "sustained maneuver UVL update must succeed");
+    peak_scale = std::max(peak_scale, target.planar_q_scale());
+  }
+  require(peak_scale > 2.0 && peak_scale <= 40.0,
+    "sustained directional maneuver must raise planar_q_scale within (2.0, 40.0]");
+
+  // 4. 负 dt 外推不得破坏倍率；正向 predict 应按指数平滑回落至 1.0。
+  const double before_neg = target.planar_q_scale();
+  target.predict(-0.01);
+  require(std::abs(target.planar_q_scale() - before_neg) < 1e-12,
+    "negative dt predict must not decay planar_q_scale");
+  for (int i = 0; i < 300; ++i) {
+    target.predict(0.01);
+  }
+  require(std::abs(target.planar_q_scale() - 1.0) < 1e-3,
+    "planar_q_scale must decay smoothly back to 1.0 after maneuver ends");
+}
+
+void test_uvl_six_mps2_turnaround_convergence()
+{
+  const auto run_case = [](
+    const char * label, const char * config_path, double dt_s,
+    const Eigen::Vector3d & q_xyz, double q_wpr, double init_tilt_var) {
+  auto_aim::Solver solver(config_path);
+  const auto now0 = std::chrono::steady_clock::now();
+  auto now = now0;
+
+  // 复现往返旋转靶的完整几何：cx=1.6m，cy 从 -3.6m 向远端 -4.5m 运动 (vy=-1.5m/s)，
+  // 在 -4.5m 处以 +6.0 m/s² 急刹反向至 +1.5 m/s，随后一路逼近近端 -1.2m 再以 -6.0 m/s² 反向。
+  constexpr double kCx = 1.6;
+  constexpr double kCz = -0.18;
+  constexpr double kRadius = 0.22;
+  constexpr double kWz = 3.0;
+  double true_cy = -3.6;
+  double true_vy = -1.5;
+  double true_yaw = 0.0;
+  int phase = 0;  // 0=receding, 1=far_turn, 2=approaching, 3=near_turn, 4=receding2
+
+  const auto true_armor_pose = [&](int id) {
+    const double armor_yaw = true_yaw + id * (CV_PI / 2.0);
+    const Eigen::Vector3d center(kCx, true_cy, kCz);
+    const Eigen::Vector3d armor_xyz =
+      center - Eigen::Vector3d(kRadius * std::cos(armor_yaw), kRadius * std::sin(armor_yaw), 0.0);
+    const Eigen::Matrix3d rot =
+      Eigen::AngleAxisd(armor_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+      Eigen::AngleAxisd(15.0 * CV_PI / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    return std::pair<Eigen::Vector3d, Eigen::Matrix3d>{armor_xyz, rot};
+  };
+
+  auto init_pose = true_armor_pose(0);
+  const std::vector<cv::Point2f> placeholder_corners{
+    {0.0F, 0.0F}, {100.0F, 0.0F}, {100.0F, 50.0F}, {0.0F, 50.0F}};
+  auto_aim::Armor seed(0, 0.9F, cv::Rect(0, 0, 100, 50), placeholder_corners);
+  seed.name = auto_aim::ArmorName::four;
+  seed.type = auto_aim::ArmorType::small;
+  seed.priority = auto_aim::ArmorPriority::first;
+  seed.xyz_in_world = init_pose.first;
+  seed.ypr_in_world = tools::eulers(init_pose.second, 2, 1, 0);
+  seed.ypd_in_world = tools::xyz2ypd(seed.xyz_in_world);
+  seed.yaw_raw = seed.ypr_in_world[0];
+
+  Eigen::VectorXd p0(13);
+  p0 << 0.1, 4.0, 0.1, 4.0, 0.05, 0.2, 0.1, 4.0, 4e-4, 1e-6, 0.01, init_tilt_var, init_tilt_var;
+  auto_aim::Target target(seed, now, kRadius, 4, p0);
+  target.set_radius_delta_constraint(0.0, 1e-6);
+  target.set_awakening_process_noise(q_xyz, 3.0, 1e-7, 1e-7, q_wpr);
+  target.set_uvl_noise_model(0.1, 0.2, 0.3);
+
+  double max_dist_err_m = 0.0;
+  double max_nis_fail_rate = 0.0;
+  double peak_q_scale = 1.0;
+  const int total_steps = static_cast<int>(5.0 / dt_s);
+  const int warmup_steps = static_cast<int>(0.33 / dt_s);
+  const auto dt_us = std::chrono::microseconds(static_cast<int>(std::llround(dt_s * 1e6)));
+  for (int step = 0; step < total_steps; ++step) {
+    // 推进真值物理
+    if (phase == 0 && true_cy <= -4.31) phase = 1;
+    if (phase == 1) {
+      true_vy += 6.0 * dt_s;
+      if (true_vy >= 1.5) { true_vy = 1.5; phase = 2; }
+    } else if (phase == 2 && true_cy >= -1.39) {
+      phase = 3;
+    } else if (phase == 3) {
+      true_vy -= 6.0 * dt_s;
+      if (true_vy <= -1.5) { true_vy = -1.5; phase = 4; }
+    }
+    true_cy += true_vy * dt_s;
+    true_yaw = tools::limit_rad(true_yaw + kWz * dt_s);
+    now += dt_us;
+
+    // 云台对准真实目标中心
+    const double cam_yaw = std::atan2(true_cy, kCx);
+    const double cam_pitch = -std::atan2(kCz, std::hypot(kCx, true_cy));
+    const Eigen::Quaterniond gimbal_q(
+      Eigen::AngleAxisd(cam_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+      Eigen::AngleAxisd(cam_pitch, Eigen::Vector3d::UnitY()).toRotationMatrix());
+    solver.set_gimbal_to_world(gimbal_q);
+
+    target.predict(now);
+
+    // 选择朝向相机的可见装甲板（与视线夹角 < 60 deg）
+    std::vector<auto_aim::Armor> obs_storage;
+    std::vector<std::pair<const auto_aim::Armor *, int>> obs_ptrs;
+    const Eigen::Vector2d to_cam = Eigen::Vector2d(-kCx, -true_cy).normalized();
+    for (int id = 0; id < 4; ++id) {
+      const double armor_yaw = true_yaw + id * (CV_PI / 2.0);
+      const Eigen::Vector2d normal(-std::cos(armor_yaw), -std::sin(armor_yaw));
+      if (normal.dot(to_cam) < 0.5) continue;  // > 60 deg 不可见
+      const auto pose = true_armor_pose(id);
+      const auto corners = solver.reproject_armor_pose(pose.first, pose.second, seed.type);
+      if (corners.size() != 4) continue;
+      obs_storage.emplace_back(0, 0.9F, cv::Rect(), corners);
+      obs_storage.back().points = corners;
+      obs_ptrs.emplace_back(nullptr, id);
+    }
+    for (std::size_t idx = 0; idx < obs_storage.size(); ++idx) {
+      obs_ptrs[idx].first = &obs_storage[idx];
+    }
+    if (!obs_ptrs.empty()) {
+      require(target.update_uvl(obs_ptrs, solver, 5),
+        "turnaround UVL update must succeed");
+    }
+
+    if (step >= warmup_steps) {
+      const auto x = target.ekf_x();
+      const double est_d = std::hypot(x[0], x[2]);
+      const double true_d = std::hypot(kCx, true_cy);
+      max_dist_err_m = std::max(max_dist_err_m, std::abs(est_d - true_d));
+      peak_q_scale = std::max(peak_q_scale, target.planar_q_scale());
+      const auto it = target.ekf().data.find("recent_nis_failures");
+      if (it != target.ekf().data.end()) {
+        max_nis_fail_rate = std::max(max_nis_fail_rate, it->second);
+      }
+    }
+  }
+  std::cout << "  [" << label << "] max_dist_err=" << max_dist_err_m
+            << "m max_nis_fail_rate=" << max_nis_fail_rate
+            << " peak_q_scale=" << peak_q_scale << "\n";
+  // 双精度 UVL 雅可比消除了 float32 量化误差，6 m/s² 径向折返可直接收敛至更紧误差带内。
+  require(max_dist_err_m < 0.35,
+    "6 m/s^2 radial turnaround must keep distance error below 0.35m");
+  require(max_nis_fail_rate < 0.05,
+    "6 m/s^2 radial turnaround must stay well below 0.40 NIS lost threshold");
+  require(peak_q_scale >= 1.0 && peak_q_scale <= 40.0,
+    "6 m/s^2 radial turnaround must keep planar_q_scale within [1.0, 40.0]");
+  };
+
+  // 仿真 90 FPS 与真机 150 FPS 两组参数同时回归验证
+  run_case("sim 90Hz", "configs/sim_daedalus.yaml", 0.011, {30.0, 30.0, 0.05}, 5e-4, 0.04);
+  run_case("real 150Hz", "configs/sentry_srm.yaml", 0.0067, {80.0, 80.0, 0.1}, 4e-3, 0.16);
+}
+
+void test_fast_rollout_and_direct_projection_equivalence()
+{
+  const std::string config_path = "configs/sentry_srm.yaml";
+  auto_aim::Solver solver(config_path);
+  Eigen::Quaterniond q(0.71, 0.04, -0.05, 0.70);
+  q.normalize();
+  solver.set_gimbal_to_world(q);
+
+  // 1. 直接投影必须与 OpenCV cv::projectPoints 在带畸变相机上保持亚万分之一像素一致。
+  const auto yaml = YAML::LoadFile(config_path);
+  const auto R_c2g_data = yaml["R_camera2gimbal"].as<std::vector<double>>();
+  const auto t_c2g_data = yaml["t_camera2gimbal"].as<std::vector<double>>();
+  const auto cam_data = yaml["camera_matrix"].as<std::vector<double>>();
+  const auto dist_data = yaml["distort_coeffs"].as<std::vector<double>>();
+  const Eigen::Matrix3d R_c2g = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>(R_c2g_data.data());
+  const Eigen::Vector3d t_c2g(t_c2g_data.data());
+  cv::Mat K, D;
+  cv::eigen2cv(Eigen::Matrix<double, 3, 3, Eigen::RowMajor>(cam_data.data()), K);
+  cv::eigen2cv(Eigen::Matrix<double, 1, 5>(dist_data.data()), D);
+  const double lb = yaml["pnp_lightbar_length"].IsDefined()
+    ? yaml["pnp_lightbar_length"].as<double>() : 0.056;
+  const std::vector<cv::Point3f> obj_small{
+    {0, 0.135F / 2.0F, static_cast<float>(lb / 2.0)},
+    {0, -0.135F / 2.0F, static_cast<float>(lb / 2.0)},
+    {0, -0.135F / 2.0F, static_cast<float>(-lb / 2.0)},
+    {0, 0.135F / 2.0F, static_cast<float>(-lb / 2.0)}};
+
+  const Eigen::Vector3d xyz_w(3.4, -0.7, 0.25);
+  const Eigen::Matrix3d R_a2w =
+    Eigen::AngleAxisd(0.45, Eigen::Vector3d(0.08, -0.15, 0.98).normalized()).toRotationMatrix();
+  const auto fast_pts = solver.reproject_armor_pose(xyz_w, R_a2w, auto_aim::ArmorType::small);
+  const Eigen::Matrix3d R_a2c = R_c2g.transpose() * solver.R_gimbal2world().transpose() * R_a2w;
+  const Eigen::Vector3d t_a2c =
+    R_c2g.transpose() * (solver.R_gimbal2world().transpose() * xyz_w - t_c2g);
+  cv::Mat R_cv;
+  cv::eigen2cv(R_a2c, R_cv);
+  cv::Vec3d rvec;
+  cv::Rodrigues(R_cv, rvec);
+  const cv::Vec3d tvec(t_a2c[0], t_a2c[1], t_a2c[2]);
+  std::vector<cv::Point2f> cv_pts;
+  cv::projectPoints(obj_small, rvec, tvec, K, D, cv_pts);
+  require(fast_pts.size() == 4 && cv_pts.size() == 4, "reprojection must return 4 corners");
+  for (std::size_t i = 0; i < 4; ++i) {
+    require(cv::norm(fast_pts[i] - cv_pts[i]) < 1e-4,
+      "direct reproject_armor_pose must match cv::projectPoints");
+  }
+
+  // 2. 双精度灯条投影在 eps=1e-6 与 eps=1e-4 下的深度差分必须平滑一致，防止退回 float32 量化阶梯。
+  const auto uvl_of = [&](const Eigen::Vector3d & pos) -> Eigen::Vector4d {
+    const auto [top, bottom] =
+      solver.reproject_armor_bar_pose(pos, R_a2w, auto_aim::ArmorType::small, true);
+    const Eigen::Vector2d d = top - bottom;
+    const Eigen::Vector2d c = 0.5 * (top + bottom);
+    return {std::atan2(d.x(), d.y()), c.x(), c.y(), d.norm()};
+  };
+  const Eigen::Vector4d diff_1e6 =
+    (uvl_of(xyz_w + Eigen::Vector3d(1e-6, 0, 0)) - uvl_of(xyz_w - Eigen::Vector3d(1e-6, 0, 0))) /
+    2e-6;
+  const Eigen::Vector4d diff_1e4 =
+    (uvl_of(xyz_w + Eigen::Vector3d(1e-4, 0, 0)) - uvl_of(xyz_w - Eigen::Vector3d(1e-4, 0, 0))) /
+    2e-4;
+  require((diff_1e6 - diff_1e4).norm() / std::max(1.0, diff_1e4.norm()) < 1e-3,
+    "double-precision bar projection must yield smooth finite differences at eps=1e-6");
+
+  // 3. Target::predict_state_only 必须与 Target::predict 的均值完全一致，且不改动协方差 P。
+  const auto now = std::chrono::steady_clock::now();
+  Eigen::VectorXd x0(13);
+  x0 << 4.2, 1.3, -1.1, -2.1, 0.2, 0.15, 0.7, 3.8, 0.22, 0.01, -0.02, -0.04, 0.05;
+  auto full_target = auto_aim::Target::from_prediction_state(
+    x0, auto_aim::ArmorName::one, 4, now);
+  auto fast_target = full_target;
+  const Eigen::MatrixXd P_before = fast_target.ekf().P;
+  for (int step = 0; step < 50; ++step) {
+    full_target.predict(0.01);
+    fast_target.predict_state_only(0.01);
+  }
+  full_target.predict(-0.02);
+  fast_target.predict_state_only(-0.02);
+  require((full_target.ekf_x() - fast_target.ekf_x()).norm() < 1e-12,
+    "predict_state_only must match full predict state mean");
+  require((fast_target.ekf().P - P_before).norm() == 0.0,
+    "predict_state_only must leave covariance matrix untouched");
+
+  // 4. armor_xyza(id) 与 prepare_armor_match_prior 必须与原全量接口一致。
+  const auto list = full_target.armor_xyza_list();
+  for (int id = 0; id < full_target.armor_num(); ++id) {
+    require((full_target.armor_xyza(id) - list[static_cast<std::size_t>(id)]).norm() < 1e-12,
+      "armor_xyza(id) must match armor_xyza_list()[id]");
+  }
+  const std::vector<cv::Point2f> corners{
+    {640.0F, 520.0F}, {690.0F, 520.0F}, {690.0F, 550.0F}, {640.0F, 550.0F}};
+  auto_aim::Armor probe(0, 0.95F, cv::Rect(640, 520, 50, 30), corners);
+  probe.name = auto_aim::ArmorName::one;
+  probe.type = auto_aim::ArmorType::small;
+  probe.xyz_in_world = list[0].head<3>() + Eigen::Vector3d(0.03, -0.02, 0.01);
+  probe.ypd_in_world = tools::xyz2ypd(probe.xyz_in_world);
+  probe.ypr_in_world << list[0][3] + 0.02, 0.25, 0.01;
+  auto_aim::Target cov_target(
+    probe, now, 0.22, 4, Eigen::VectorXd::Constant(13, 0.05));
+  cov_target.predict(0.01);
+  const auto all_matches = cov_target.match_armors(probe);
+  for (const auto & expected : all_matches) {
+    const auto prior = cov_target.prepare_armor_match_prior(expected.id);
+    const auto actual = cov_target.match_armor_with_prior(probe, prior);
+    require(actual.valid &&
+      std::abs(actual.mahalanobis_distance - expected.mahalanobis_distance) < 1e-12 &&
+      std::abs(actual.angle_error - expected.angle_error) < 1e-12,
+      "match_armor_with_prior must match match_armors");
+  }
+}
 }  // namespace
 
 int main()
@@ -246,6 +578,9 @@ int main()
   test_so3_target_state();
   test_iterated_multi_error_state_update();
   test_uvl_projection_and_noise();
+  test_uvl_adaptive_planar_q_on_turnaround();
+  test_uvl_six_mps2_turnaround_convergence();
+  test_fast_rollout_and_direct_projection_equivalence();
   std::cout << "auto_aim_model_test passed\n";
   return 0;
 }

@@ -13,7 +13,7 @@ cv::Mat render_debug_view(
     const std::list<auto_aim::Armor> & armors,
     const std::list<auto_aim::Target> & targets,
     const auto_aim::Solver & solver,
-    const auto_aim::Aimer & aimer,
+    const auto_aim::AimPoint & debug_aim_point,
     bool aimer_called,
     const std::string & tracker_state,
     const io::Command & command)
@@ -33,9 +33,9 @@ cv::Mat render_debug_view(
             tools::draw_points(debug_image, points, {0, 255, 0});
         }
     }
-    if (aimer_called && aimer.debug_aim_point.valid && !targets.empty()) {
+    if (aimer_called && debug_aim_point.valid && !targets.empty()) {
         const auto & target = targets.front();
-        const auto & point = aimer.debug_aim_point.xyza;
+        const auto & point = debug_aim_point.xyza;
         const auto points = solver.reproject_armor(
             point.head(3), point[3], target.armor_type, target.name);
         tools::draw_points(debug_image, points, {0, 0, 255});
@@ -48,5 +48,21 @@ cv::Mat render_debug_view(
         {10, 30});
     cv::resize(debug_image, debug_image, {}, 0.5, 0.5);
     return debug_image;
+}
+
+cv::Mat render_debug_view(
+    const cv::Mat & image,
+    std::uint64_t frame_sequence,
+    const std::list<auto_aim::Armor> & armors,
+    const std::list<auto_aim::Target> & targets,
+    const auto_aim::Solver & solver,
+    const auto_aim::Aimer & aimer,
+    bool aimer_called,
+    const std::string & tracker_state,
+    const io::Command & command)
+{
+    return render_debug_view(
+        image, frame_sequence, armors, targets, solver, aimer.debug_aim_point,
+        aimer_called, tracker_state, command);
 }
 }  // namespace auto_aim

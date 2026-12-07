@@ -20,6 +20,17 @@ cv::Mat render_debug_view(
     const std::list<auto_aim::Armor> & armors,
     const std::list<auto_aim::Target> & targets,
     const auto_aim::Solver & solver,
+    const auto_aim::AimPoint & debug_aim_point,
+    bool aimer_called,
+    const std::string & tracker_state,
+    const io::Command & command);
+
+cv::Mat render_debug_view(
+    const cv::Mat & image,
+    std::uint64_t frame_sequence,
+    const std::list<auto_aim::Armor> & armors,
+    const std::list<auto_aim::Target> & targets,
+    const auto_aim::Solver & solver,
     const auto_aim::Aimer & aimer,
     bool aimer_called,
     const std::string & tracker_state,
