@@ -539,12 +539,15 @@ void Gimbal::read_thread()
                            Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX());
     q.normalize();
 
+    // 下位机串口 pitch 为右手系（负=抬头，正=低头），与 AngleAxis(pitch, +Y) 一致；
+    // GimbalState::pitch 对外统一为向上为正（与仿真桥接及 AimPipeline 保持一致）。
+    const double pitch_up = -pitch;
     std::vector<float> event_bullet_speeds;
     event_bullet_speeds.reserve(frames.size());
     {
       std::lock_guard<std::mutex> lock(mutex_);
       state_.yaw = static_cast<float>(yaw);
-      state_.pitch = static_cast<float>(pitch);
+      state_.pitch = static_cast<float>(pitch_up);
       state_.received_at = read_completed_at;
       // 下位机没有采样时戳或角速度；短间隔攒到 2 ms 再差分，避免量化噪声被放大。
       // 断流超过 100 ms 时废弃旧斜率，重连后重新建立速度初态。
@@ -556,7 +559,7 @@ void Gimbal::read_thread()
           const double alpha = -std::expm1(-dt / kVelocityFilterTauSeconds);
           const double yaw_rate =
               tools::limit_rad(yaw - velocity_sample_yaw) / dt;
-          const double pitch_rate = (pitch - velocity_sample_pitch) / dt;
+          const double pitch_rate = (pitch_up - velocity_sample_pitch) / dt;
           if (std::isfinite(yaw_rate) && std::isfinite(pitch_rate)) {
             state_.yaw_vel = static_cast<float>(state_.velocity_valid
                 ? state_.yaw_vel + alpha * (yaw_rate - state_.yaw_vel)
@@ -570,14 +573,14 @@ void Gimbal::read_thread()
           }
           velocity_sample_at = read_completed_at;
           velocity_sample_yaw = yaw;
-          velocity_sample_pitch = pitch;
+          velocity_sample_pitch = pitch_up;
         } else if (dt > 0.1) {
           state_.yaw_vel = 0.0F;
           state_.pitch_vel = 0.0F;
           state_.velocity_valid = false;
           velocity_sample_at = read_completed_at;
           velocity_sample_yaw = yaw;
-          velocity_sample_pitch = pitch;
+          velocity_sample_pitch = pitch_up;
         }
       } else {
         state_.yaw_vel = 0.0F;
@@ -585,7 +588,7 @@ void Gimbal::read_thread()
         state_.velocity_valid = false;
         velocity_sample_at = read_completed_at;
         velocity_sample_yaw = yaw;
-        velocity_sample_pitch = pitch;
+        velocity_sample_pitch = pitch_up;
       }
       float speed = state_.bullet_speed;
       for (const auto & frame : frames) {

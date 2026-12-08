@@ -75,12 +75,13 @@ inline std::optional<EncodedVisionToGimbal> encode_vision_to_gimbal(
             !std::isfinite(command.pitch_vel_rad_s) || !std::isfinite(command.pitch_acc_rad_s2)) {
             return std::nullopt;
         }
+        // 下位机串口 pitch 与世界坐标系右手系一致（负=抬头，正=低头），直接按弧度转角度下发。
         encoded.yaw_deg = command.yaw_rad * kRadToDeg;
-        encoded.pitch_deg = -command.pitch_rad * kRadToDeg;
+        encoded.pitch_deg = command.pitch_rad * kRadToDeg;
         encoded.yaw_vel_deg_s = command.yaw_vel_rad_s * kRadToDeg;
-        encoded.pitch_vel_deg_s = -command.pitch_vel_rad_s * kRadToDeg;
+        encoded.pitch_vel_deg_s = command.pitch_vel_rad_s * kRadToDeg;
         encoded.yaw_acc_deg_s2 = command.yaw_acc_rad_s2 * kRadToDeg;
-        encoded.pitch_acc_deg_s2 = -command.pitch_acc_rad_s2 * kRadToDeg;
+        encoded.pitch_acc_deg_s2 = command.pitch_acc_rad_s2 * kRadToDeg;
         if (!std::isfinite(encoded.yaw_deg) || !std::isfinite(encoded.pitch_deg) ||
             !std::isfinite(encoded.yaw_vel_deg_s) || !std::isfinite(encoded.pitch_vel_deg_s) ||
             !std::isfinite(encoded.yaw_acc_deg_s2) || !std::isfinite(encoded.pitch_acc_deg_s2)) {

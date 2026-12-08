@@ -63,11 +63,11 @@ int main()
     require(get_u16_le(encoded->bytes, 28) == 4);
     require(get_i32_le(encoded->bytes, 14) == 1);
     expect_near(get_f32_le(encoded->bytes, 4), 0.25F * kRadToDeg);
-    expect_near(get_f32_le(encoded->bytes, 8), -0.3F * kRadToDeg);
+    expect_near(get_f32_le(encoded->bytes, 8), 0.3F * kRadToDeg);
     expect_near(get_f32_le(encoded->bytes, 20), 0.1F * kRadToDeg);
-    expect_near(get_f32_le(encoded->bytes, 24), -0.4F * kRadToDeg);
+    expect_near(get_f32_le(encoded->bytes, 24), 0.4F * kRadToDeg);
     expect_near(get_f32_le(encoded->bytes, 30), -0.2F * kRadToDeg);
-    expect_near(get_f32_le(encoded->bytes, 34), -0.5F * kRadToDeg);
+    expect_near(get_f32_le(encoded->bytes, 34), 0.5F * kRadToDeg);
 
     const auto lost = io::encode_vision_to_gimbal(
         io::VisionToGimbal{false, true, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F});
