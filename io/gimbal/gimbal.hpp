@@ -115,6 +115,7 @@ private:
   bool periodic_tx_started_ = false;
   std::chrono::steady_clock::duration tx_period_{};
   std::chrono::milliseconds command_timeout_{50};
+  bool pitch_positive_up_ = false;
   std::uint64_t tx_write_failures_ = 0;
   double last_tx_interval_ms_ = -1.0;
   double last_tx_yaw_deg_ = 0.0;

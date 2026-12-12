@@ -69,6 +69,17 @@ int main()
     expect_near(get_f32_le(encoded->bytes, 30), -0.2F * kRadToDeg);
     expect_near(get_f32_le(encoded->bytes, 34), 0.5F * kRadToDeg);
 
+    // 验证 pitch_positive_up=true（步兵串口正=抬头）只反转 pitch 及其导数，不影响 yaw。
+    const auto encoded_up = io::encode_vision_to_gimbal(
+        io::VisionToGimbal{true, true, 0.25F, 0.1F, -0.2F, 0.3F, 0.4F, 0.5F}, true);
+    require(encoded_up.has_value());
+    expect_near(get_f32_le(encoded_up->bytes, 4), 0.25F * kRadToDeg);
+    expect_near(get_f32_le(encoded_up->bytes, 8), -0.3F * kRadToDeg);
+    expect_near(get_f32_le(encoded_up->bytes, 20), 0.1F * kRadToDeg);
+    expect_near(get_f32_le(encoded_up->bytes, 24), -0.4F * kRadToDeg);
+    expect_near(get_f32_le(encoded_up->bytes, 30), -0.2F * kRadToDeg);
+    expect_near(get_f32_le(encoded_up->bytes, 34), -0.5F * kRadToDeg);
+
     const auto lost = io::encode_vision_to_gimbal(
         io::VisionToGimbal{false, true, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F});
     require(lost.has_value());

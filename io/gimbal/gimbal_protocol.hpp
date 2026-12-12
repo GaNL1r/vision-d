@@ -63,10 +63,13 @@ inline void put_f32_le(std::array<std::uint8_t, 38> & bytes, std::size_t offset,
 }
 
 // 单一编码入口确保单位、pitch 符号、小端字节序与 38 字节单帧写入一致。
+// pitch_positive_up=false（默认，哨兵）：串口右手系（负=抬头，正=低头）；
+// pitch_positive_up=true（步兵等）：串口正=抬头、负=低头，编码时对 pitch 及其一/二阶导取反。
 inline std::optional<EncodedVisionToGimbal> encode_vision_to_gimbal(
-    const VisionToGimbal & command)
+    const VisionToGimbal & command, bool pitch_positive_up = false)
 {
     constexpr float kRadToDeg = 57.295779513082320876F;
+    const float pitch_sign = pitch_positive_up ? -1.0F : 1.0F;
     EncodedVisionToGimbal encoded;
 
     if (command.control) {
@@ -75,13 +78,12 @@ inline std::optional<EncodedVisionToGimbal> encode_vision_to_gimbal(
             !std::isfinite(command.pitch_vel_rad_s) || !std::isfinite(command.pitch_acc_rad_s2)) {
             return std::nullopt;
         }
-        // 下位机串口 pitch 与世界坐标系右手系一致（负=抬头，正=低头），直接按弧度转角度下发。
         encoded.yaw_deg = command.yaw_rad * kRadToDeg;
-        encoded.pitch_deg = command.pitch_rad * kRadToDeg;
+        encoded.pitch_deg = pitch_sign * command.pitch_rad * kRadToDeg;
         encoded.yaw_vel_deg_s = command.yaw_vel_rad_s * kRadToDeg;
-        encoded.pitch_vel_deg_s = command.pitch_vel_rad_s * kRadToDeg;
+        encoded.pitch_vel_deg_s = pitch_sign * command.pitch_vel_rad_s * kRadToDeg;
         encoded.yaw_acc_deg_s2 = command.yaw_acc_rad_s2 * kRadToDeg;
-        encoded.pitch_acc_deg_s2 = command.pitch_acc_rad_s2 * kRadToDeg;
+        encoded.pitch_acc_deg_s2 = pitch_sign * command.pitch_acc_rad_s2 * kRadToDeg;
         if (!std::isfinite(encoded.yaw_deg) || !std::isfinite(encoded.pitch_deg) ||
             !std::isfinite(encoded.yaw_vel_deg_s) || !std::isfinite(encoded.pitch_vel_deg_s) ||
             !std::isfinite(encoded.yaw_acc_deg_s2) || !std::isfinite(encoded.pitch_acc_deg_s2)) {

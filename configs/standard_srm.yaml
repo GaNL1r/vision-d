@@ -83,11 +83,12 @@ max_side_ratio: 1.5
 max_rectangular_error: 25 # degree
 
 #####-----USB云台通信参数-----#####
-com_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_206C327D4232-if00"
+com_port: "/dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_206C327E4232-if00"
 # 周期下发配置：115200 波特率，主机每 1 ms 发送一次最新命令（不积压历史帧）。
 gimbal_baudrate: 115200
 gimbal_command_tx_hz: 1000
 gimbal_command_timeout_ms: 50 # 视觉命令超时后保留角度但强制清除开火位
+gimbal_pitch_positive_up: true # 步兵下位机串口 pitch 为正=抬头、负=低头（哨兵默认 false 为正=低头）
 # 串口偏移用于修正原始反馈姿态查询时刻；负值使查询时刻提前，单位 us。
 serial_send_to_image_microseconds: -3750
 #####-----tracker参数-----#####

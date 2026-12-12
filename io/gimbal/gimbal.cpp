@@ -96,6 +96,8 @@ Gimbal::Gimbal(const std::string & config_path)
     ? yaml["gimbal_command_tx_hz"].as<double>() : 1000.0;
   const auto command_timeout_ms = yaml["gimbal_command_timeout_ms"]
     ? yaml["gimbal_command_timeout_ms"].as<int>() : 50;
+  pitch_positive_up_ = yaml["gimbal_pitch_positive_up"]
+    ? yaml["gimbal_pitch_positive_up"].as<bool>() : false;
   if (baudrate < 1200U || baudrate > 4000000U || !std::isfinite(command_tx_hz) ||
       command_tx_hz < 1.0 || command_tx_hz > 2000.0 || command_timeout_ms < 1 ||
       command_timeout_ms > 1000) {
@@ -203,7 +205,7 @@ bool Gimbal::send(io::VisionToGimbal command)
 
 bool Gimbal::send_impl(const VisionToGimbal & command, bool periodic)
 {
-  const auto encoded = encode_vision_to_gimbal(command);
+  const auto encoded = encode_vision_to_gimbal(command, pitch_positive_up_);
   if (!encoded) {
     std::uint64_t failures = 0;
     {
@@ -532,16 +534,16 @@ void Gimbal::read_thread()
     // 同一 read 内没有独立的采样时间，只把最后一帧写入姿态缓存。
     const auto & latest = frames.back().gimbal;
     const auto yaw = static_cast<double>(latest.yaw * DEG_TO_RAD);
-    const auto pitch = static_cast<double>(latest.pitch * DEG_TO_RAD);
+    const auto wire_pitch = static_cast<double>(latest.pitch * DEG_TO_RAD);
     const auto roll = static_cast<double>(latest.roll * DEG_TO_RAD);
+    // 右手系 pitch（低头为正、抬头为负）用于构造世界四元数 q；
+    // GimbalState::pitch 对外统一为抬头为正（与仿真桥接及 AimPipeline 保持一致）。
+    const double pitch_rh = pitch_positive_up_ ? -wire_pitch : wire_pitch;
+    const double pitch_up = -pitch_rh;
     Eigen::Quaterniond q = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
-                           Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
+                           Eigen::AngleAxisd(pitch_rh, Eigen::Vector3d::UnitY()) *
                            Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX());
     q.normalize();
-
-    // 下位机串口 pitch 为右手系（负=抬头，正=低头），与 AngleAxis(pitch, +Y) 一致；
-    // GimbalState::pitch 对外统一为向上为正（与仿真桥接及 AimPipeline 保持一致）。
-    const double pitch_up = -pitch;
     std::vector<float> event_bullet_speeds;
     event_bullet_speeds.reserve(frames.size());
     {
