@@ -183,19 +183,12 @@ std::string Gimbal::str(GimbalMode mode) const
 
 Eigen::Quaterniond Gimbal::q(std::chrono::steady_clock::time_point t)
 {
-  while (true) {
-    auto [q_a, t_a] = queue_.pop();
-    auto [q_b, t_b] = queue_.front();
-    auto t_ab = tools::delta_time(t_a, t_b);
-    if (t_ab <= 0.0) continue;
-    auto t_ac = tools::delta_time(t_a, t);
-    auto k = t_ac / t_ab;
-    Eigen::Quaterniond q_c = q_a.slerp(k, q_b).normalized();
-    if (t < t_a) return q_c;
-    if (!(t_a < t && t <= t_b)) continue;
-
-    return q_c;
+  // 复用经过验证的 feedback_buffer_ 插值路径；旧 queue_ 实现中 delta_time(t_a, t_b)
+  // 参数写反导致 t_ab <= 0 永久死循环，卡死 capture 等标定程序。
+  if (const auto matched = sample_at(t)) {
+    return matched->q;
   }
+  return Eigen::Quaterniond::Identity();
 }
 
 bool Gimbal::send(io::VisionToGimbal command)
