@@ -35,6 +35,26 @@ auto_aim::LateralAccelFeedforwardConfig load_lateral_accel_ff_config(
     }
     return cfg;
 }
+
+auto_aim::AngularAccelFeedforwardConfig load_angular_accel_ff_config(
+    const std::string & config_path)
+{
+    auto_aim::AngularAccelFeedforwardConfig cfg{};
+    const auto yaml = YAML::LoadFile(config_path);
+    if (yaml["aim_angular_accel_ff_gain"]) {
+        cfg.gain = yaml["aim_angular_accel_ff_gain"].as<double>();
+    }
+    if (yaml["aim_angular_accel_tau_ms"]) {
+        cfg.tau_ms = yaml["aim_angular_accel_tau_ms"].as<double>();
+    }
+    if (yaml["aim_angular_accel_deadband_rad_s2"]) {
+        cfg.deadband_rad_s2 = yaml["aim_angular_accel_deadband_rad_s2"].as<double>();
+    }
+    if (yaml["aim_angular_accel_max_shift_deg"]) {
+        cfg.max_shift_deg = yaml["aim_angular_accel_max_shift_deg"].as<double>();
+    }
+    return cfg;
+}
 }  // namespace
 
 AimPipeline::AimPipeline(
@@ -47,7 +67,9 @@ AimPipeline::AimPipeline(
       tracker_(config_path, solver_),
       aimer_(config_path),
       velocity_filter_(
-          lateral_velocity_tau_ms, load_lateral_accel_ff_config(config_path)),
+          lateral_velocity_tau_ms,
+          load_lateral_accel_ff_config(config_path),
+          load_angular_accel_ff_config(config_path)),
       planner_(config_path, {}, auto_aim::PlannerMode::tx_pitch_only),
       shooter_(config_path, enable_fire)
 {

@@ -352,11 +352,16 @@ void Target::predict(double dt)
       car_rotation * scaled_q_xyz.asDiagonal() * car_rotation.transpose();
     if (dt > 0.0) {
       last_positive_predict_dt_s_ = std::clamp(dt, 0.001, 0.15);
+      constexpr double kAdaptiveQDecayTauSeconds = 0.25;
       if (planar_q_scale_ > 1.0) {
-        constexpr double kPlanarQDecayTauSeconds = 0.25;
         planar_q_scale_ =
-          1.0 + (planar_q_scale_ - 1.0) * std::exp(-dt / kPlanarQDecayTauSeconds);
+          1.0 + (planar_q_scale_ - 1.0) * std::exp(-dt / kAdaptiveQDecayTauSeconds);
         if (planar_q_scale_ < 1.001) planar_q_scale_ = 1.0;
+      }
+      if (yaw_q_scale_ > 1.0) {
+        yaw_q_scale_ =
+          1.0 + (yaw_q_scale_ - 1.0) * std::exp(-dt / kAdaptiveQDecayTauSeconds);
+        if (yaw_q_scale_ < 1.001) yaw_q_scale_ = 1.0;
       }
       // 仅在超过 50 ms 的丢帧空窗才额外衰减机动 EMA，避免正常帧率下削弱持续机动累积。
       if (dt > 0.05) {
@@ -381,10 +386,11 @@ void Target::predict(double dt)
           q_velocity * acceleration_covariance;
       }
     }
-    Q(kRotZ, kRotZ) = q_position * q_yaw_;
-    Q(kRotZ, kYawRate) = q_cross * q_yaw_;
-    Q(kYawRate, kRotZ) = q_cross * q_yaw_;
-    Q(kYawRate, kYawRate) = q_velocity * q_yaw_;
+    const double scaled_q_yaw = q_yaw_ * yaw_q_scale_;
+    Q(kRotZ, kRotZ) = q_position * scaled_q_yaw;
+    Q(kRotZ, kYawRate) = q_cross * scaled_q_yaw;
+    Q(kYawRate, kRotZ) = q_cross * scaled_q_yaw;
+    Q(kYawRate, kYawRate) = q_velocity * scaled_q_yaw;
     Q(kRotY, kRotY) = q_wpr_ * std::abs(dt);
     Q(kRotX, kRotX) = q_wpr_ * std::abs(dt);
     Q(kRadius, kRadius) = q_radius_;
@@ -960,14 +966,18 @@ bool Target::update_uvl_bars(
 
       constexpr double kManeuverGate = 1.00;
       constexpr double kMaxPlanarQScale = 40.0;
+      constexpr double kMaxYawQScale = 20.0;
       const double severity = std::max(
         uvl_innovation_bias_ema_.norm(), uvl_normalized_nis_ema_);
-      // 前哨站为固定旋转体，不触发平面平移机动 Q 放大。
+      // 前哨站为固定匀速旋转体，不触发平面平移或角速度机动 Q 放大。
       if (this->name != ArmorName::outpost && severity > kManeuverGate) {
         const double excess = severity / kManeuverGate - 1.0;
         const double target_scale = std::clamp(
           1.0 + 40.0 * excess, 1.0, kMaxPlanarQScale);
         planar_q_scale_ = std::max(planar_q_scale_, target_scale);
+        const double yaw_target_scale = std::clamp(
+          1.0 + 20.0 * excess, 1.0, kMaxYawQScale);
+        yaw_q_scale_ = std::max(yaw_q_scale_, yaw_target_scale);
       }
     }
   }
@@ -1310,6 +1320,18 @@ Target Target::with_prediction_planar_velocity(double vx, double vy) const
     Target copy = *this;
     copy.ekf_.x[kVcx] = vx;
     copy.ekf_.x[kVcy] = vy;
+    return copy;
+}
+
+Target Target::with_prediction_motion(double vx, double vy, double omega) const
+{
+    if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(omega)) {
+        throw std::invalid_argument("Non-finite aim prediction motion");
+    }
+    Target copy = *this;
+    copy.ekf_.x[kVcx] = vx;
+    copy.ekf_.x[kVcy] = vy;
+    copy.ekf_.x[kYawRate] = omega;
     return copy;
 }
 

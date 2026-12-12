@@ -191,9 +191,11 @@ public:
 
   Eigen::VectorXd ekf_x() const;
   double planar_q_scale() const { return planar_q_scale_; }
+  double yaw_q_scale() const { return yaw_q_scale_; }
   // 仅生成瞄准与规划使用的速度副本；不修改 Tracker 后验状态或协方差。
-  // vx/vy 单位为 m/s，必须为有限值。
+  // vx/vy 单位为 m/s，omega 单位为 rad/s，必须为有限值。
   Target with_prediction_planar_velocity(double vx, double vy) const;
+  Target with_prediction_motion(double vx, double vy, double omega) const;
   const tools::ExtendedKalmanFilter & ekf() const;
   int armor_num() const noexcept { return armor_num_; }
   std::vector<Eigen::Vector4d> armor_xyza_list() const;
@@ -253,6 +255,7 @@ private:
   double uvl_normalized_nis_ema_ = 0.0;
   double last_positive_predict_dt_s_ = 0.011;
   double planar_q_scale_ = 1.0;
+  double yaw_q_scale_ = 1.0;
 
   bool update_ypda(
     const Armor & armor, int id,

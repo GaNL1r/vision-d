@@ -359,6 +359,71 @@ void test_lateral_accel_feedforward()
             std::abs(filter.last_accel_shift_m()) < 1e-12,
             "new target generation must reset lateral accel estimator");
 }
+
+void test_angular_accel_feedforward()
+{
+    auto_aim::LateralAccelFeedforwardConfig lat_cfg{};
+    auto_aim::AngularAccelFeedforwardConfig ang_cfg{};
+    ang_cfg.gain = 1.0;
+    ang_cfg.tau_ms = 80.0;
+    ang_cfg.deadband_rad_s2 = 2.5;
+    ang_cfg.max_accel_rad_s2 = 40.0;
+    ang_cfg.max_shift_deg = 12.0;
+    auto_aim::AimLateralVelocityFilter filter(25.0, lat_cfg, ang_cfg);
+
+    const auto base_t = std::chrono::steady_clock::now();
+    auto make_spin_target = [&](double omega, auto_aim::ArmorName name = auto_aim::ArmorName::three) {
+        auto_aim::Target t(4.0, 0.0, 0.22, 0.0);
+        t.name = name;
+        return t.with_prediction_motion(0.0, 0.0, omega);
+    };
+
+    // 1. 匀速小陀螺：角加速度为 0，前馈相位必须为 0，预测 ω 保持原值。
+    for (int i = 0; i < 30; ++i) {
+        const auto ts = base_t + std::chrono::milliseconds(10 * i);
+        const auto out = filter.apply(make_spin_target(6.5), ts, 1, 22.0);
+        require(std::abs(filter.last_angular_shift_deg()) < 1e-12 &&
+                std::abs(out.ekf_x()[7] - 6.5) < 1e-9,
+                "constant spin must not trigger angular accel feedforward");
+    }
+
+    // 2. 变速小陀螺（α = +20 rad/s²）：t_fly = 4/22 ≈ 0.1818s，
+    // 期望产生正向角加速度前馈，且限幅在 (0, 12°]。
+    auto ts_acc = base_t + std::chrono::milliseconds(300);
+    auto_aim::Target last_out = make_spin_target(6.5);
+    double last_omega = 6.5;
+    for (int i = 1; i <= 40; ++i) {
+        ts_acc = base_t + std::chrono::milliseconds(300 + 10 * i);
+        last_omega = 6.5 + 20.0 * (0.01 * i);
+        last_out = filter.apply(make_spin_target(last_omega), ts_acc, 1, 22.0);
+    }
+    require(filter.last_angular_accel_rad_s2() > 12.0 &&
+            filter.last_angular_shift_deg() > 5.0 &&
+            filter.last_angular_shift_deg() <= 12.0 + 1e-9 &&
+            last_out.ekf_x()[7] > last_omega,
+            "accelerating spin must produce bounded positive phase lead");
+
+    // 3. 极大角速度跳变必须被硬限幅在 ±12°。
+    const auto ts_spike = ts_acc + std::chrono::milliseconds(10);
+    (void)filter.apply(make_spin_target(200.0), ts_spike, 1, 10.0);
+    require(std::abs(filter.last_angular_shift_deg()) <= 12.0 + 1e-9,
+            "angular accel feedforward must respect max_shift_deg clamp");
+
+    // 4. 前哨站目标禁用角加速度前馈。
+    const auto ts_outpost = ts_spike + std::chrono::milliseconds(10);
+    const auto outpost_out = filter.apply(
+        make_spin_target(2.51, auto_aim::ArmorName::outpost), ts_outpost, 1, 22.0);
+    require(std::abs(filter.last_angular_shift_deg()) < 1e-12 &&
+            std::abs(outpost_out.ekf_x()[7] - 2.51) < 1e-9,
+            "outpost must disable angular accel feedforward");
+
+    // 5. 换目标 generation 必须重置角加速度估计。
+    const auto ts_new_gen = ts_outpost + std::chrono::milliseconds(10);
+    (void)filter.apply(make_spin_target(5.0), ts_new_gen, 2, 22.0);
+    require(std::abs(filter.last_angular_accel_rad_s2()) < 1e-12 &&
+            std::abs(filter.last_angular_shift_deg()) < 1e-12,
+            "new target generation must reset angular accel estimator");
+}
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -372,5 +437,6 @@ int main(int argc, char ** argv)
     test_tracking_matches_reference(argv[1]);
     test_async_debug_display_nonblocking_and_keys();
     test_lateral_accel_feedforward();
+    test_angular_accel_feedforward();
     return 0;
 }

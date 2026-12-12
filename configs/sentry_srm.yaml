@@ -174,6 +174,10 @@ aim_lateral_accel_ff_gain: 1.0 # 折返切向加速度前馈增益（0 关闭）
 aim_lateral_accel_tau_ms: 80.0 # ms；切向加速度 EMA 平滑时间常数
 aim_lateral_accel_deadband_mps2: 0.3 # m/s²；低于该加速度不触发前馈，防巡航抖动
 aim_lateral_accel_max_shift_m: 0.04 # m；单次前馈位移硬限幅（±4 cm）
+aim_angular_accel_ff_gain: 1.0 # 小陀螺变速角加速度前馈增益（0 关闭）；按 ½·α·t_fly² 补偿
+aim_angular_accel_tau_ms: 80.0 # ms；角加速度 EMA 平滑时间常数
+aim_angular_accel_deadband_rad_s2: 2.5 # rad/s²；高于稳态陀螺噪声底，保证匀速陀螺零抖动
+aim_angular_accel_max_shift_deg: 12.0 # deg；单次角加速度前馈相位硬限幅（±12°）
 
 #####-----Planner参数-----#####
 # 复用 SRM real_auto_aim.yaml 的响应延迟估计；换板预览提前量仍关闭。
