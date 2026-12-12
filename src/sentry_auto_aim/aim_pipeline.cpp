@@ -2,6 +2,8 @@
 #include "tools/clock.hpp"
 #include "src/sentry_auto_aim/frame_policy.hpp"
 
+#include <yaml-cpp/yaml.h>
+
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -12,6 +14,29 @@ namespace sentry
 {
 using namespace std::chrono_literals;
 
+namespace
+{
+auto_aim::LateralAccelFeedforwardConfig load_lateral_accel_ff_config(
+    const std::string & config_path)
+{
+    auto_aim::LateralAccelFeedforwardConfig cfg{};
+    const auto yaml = YAML::LoadFile(config_path);
+    if (yaml["aim_lateral_accel_ff_gain"]) {
+        cfg.gain = yaml["aim_lateral_accel_ff_gain"].as<double>();
+    }
+    if (yaml["aim_lateral_accel_tau_ms"]) {
+        cfg.tau_ms = yaml["aim_lateral_accel_tau_ms"].as<double>();
+    }
+    if (yaml["aim_lateral_accel_deadband_mps2"]) {
+        cfg.deadband_mps2 = yaml["aim_lateral_accel_deadband_mps2"].as<double>();
+    }
+    if (yaml["aim_lateral_accel_max_shift_m"]) {
+        cfg.max_shift_m = yaml["aim_lateral_accel_max_shift_m"].as<double>();
+    }
+    return cfg;
+}
+}  // namespace
+
 AimPipeline::AimPipeline(
     const std::string & config_path,
     double lateral_velocity_tau_ms,
@@ -21,7 +46,8 @@ AimPipeline::AimPipeline(
     : solver_(config_path),
       tracker_(config_path, solver_),
       aimer_(config_path),
-      velocity_filter_(lateral_velocity_tau_ms),
+      velocity_filter_(
+          lateral_velocity_tau_ms, load_lateral_accel_ff_config(config_path)),
       planner_(config_path, {}, auto_aim::PlannerMode::tx_pitch_only),
       shooter_(config_path, enable_fire)
 {
@@ -98,7 +124,8 @@ AimPlanFrame AimPipeline::plan(
         // 两个预测器共用速度副本；Tracker 和 Shooter 保留原始后验。
         auto aim_targets = tracking.targets;
         aim_targets.front() = velocity_filter_.apply(
-            tracking.targets.front(), frame_timestamp, tracker_.target_generation());
+            tracking.targets.front(), frame_timestamp, tracker_.target_generation(),
+            result.aim_bullet_speed);
         const auto aim_x = aim_targets.front().ekf_x();
         result.aim_prediction_velocity = Eigen::Vector2d(aim_x[1], aim_x[3]);
         result.aimer_command = aimer_.aim_with_explicit_speed(

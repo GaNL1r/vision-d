@@ -169,7 +169,11 @@ leaving_angle: 20 # degree
 left_yaw_offset: -1
 right_yaw_offset: -0.6
 decision_speed: 10 # rad/s
-aim_lateral_velocity_tau_ms: 100 # ms；仅平滑瞄准预测的横向速度，0 为关闭
+aim_lateral_velocity_tau_ms: 25 # ms；仅平滑瞄准预测的横向速度，0 为关闭
+aim_lateral_accel_ff_gain: 1.0 # 折返切向加速度前馈增益（0 关闭）；按 ½·a·t_fly² 补偿
+aim_lateral_accel_tau_ms: 80.0 # ms；切向加速度 EMA 平滑时间常数
+aim_lateral_accel_deadband_mps2: 0.3 # m/s²；低于该加速度不触发前馈，防巡航抖动
+aim_lateral_accel_max_shift_m: 0.04 # m；单次前馈位移硬限幅（±4 cm）
 
 #####-----Planner参数-----#####
 # 复用 SRM real_auto_aim.yaml 的响应延迟估计；换板预览提前量仍关闭。
@@ -188,7 +192,7 @@ planner_switch_preview_window_steps: 8 # 预测步长为 10 ms；8 步即 80 ms
 planner_tx_max_yaw_acc_rad_s2: 50 # 实际发送角的加速度上限，与主 Planner 的 max_yaw_acc 独立
 planner_max_iter: 60 # TinyMPC 每帧最大迭代次数
 planner_tx_mpc_rho: 1.0 # TX MPC ADMM 惩罚参数；独立于主 Planner solver
-planner_gimbal_response_delay_ms: 13 # ms；按真机日志 TX/RX 最小 MAE (9~12 ms + 串口发包开销) 对齐
+planner_gimbal_response_delay_ms: 40 # ms；按真机 wire_trace_events TX/RX 最小 MAE (40 ms) 对齐
 planner_preview_max_advance_deg: 0 # deg，0 表示关闭换板提前过渡
 planner_preview_advance_rate_deg_s: 0 # deg/s，提前过渡的最大变化率
 max_yaw_acc: 50 # rad/s²；主 Planner yaw 约束，不控制最终 TX 换板过渡

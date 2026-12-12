@@ -306,6 +306,59 @@ void test_async_debug_display_nonblocking_and_keys()
             "throttled submission must increment throttled counter");
     throttled_display.stop();
 }
+
+void test_lateral_accel_feedforward()
+{
+    auto_aim::LateralAccelFeedforwardConfig cfg{};
+    cfg.gain = 1.0;
+    cfg.tau_ms = 80.0;
+    cfg.deadband_mps2 = 0.3;
+    cfg.max_accel_mps2 = 5.0;
+    cfg.max_shift_m = 0.04;
+    auto_aim::AimLateralVelocityFilter filter(25.0, cfg);
+
+    // 构造位于 (4, 0) 的目标，切向为单位 +y 方向。
+    const auto base_t = std::chrono::steady_clock::now();
+    auto make_target = [&](double vy) {
+        auto_aim::Target t(4.0, 0.0, 0.22, 0.0);
+        return t.with_prediction_planar_velocity(0.0, vy);
+    };
+
+    // 1. 匀速巡航：加速度在死区内，前馈位移必须为 0。
+    for (int i = 0; i < 30; ++i) {
+        const auto ts = base_t + std::chrono::milliseconds(10 * i);
+        const auto out = filter.apply(make_target(1.2), ts, 1, 22.0);
+        require(std::abs(filter.last_accel_shift_m()) < 1e-12,
+                "constant lateral velocity must not trigger accel feedforward");
+        require(std::abs(out.ekf_x()[3] - 1.2) < 1e-6,
+                "constant velocity must preserve lateral velocity");
+    }
+
+    // 2. 折返匀加速（a = -2.0 m/s²）：t_fly = 4/22 ≈ 0.1818s，
+    // 期望产生负向（加速方向）前馈位移，且被限幅在 [-0.04, 0.04]。
+    auto ts_acc = base_t + std::chrono::milliseconds(300);
+    for (int i = 1; i <= 40; ++i) {
+        ts_acc = base_t + std::chrono::milliseconds(300 + 10 * i);
+        const double vy = 1.2 - 2.0 * (0.01 * i);
+        (void)filter.apply(make_target(vy), ts_acc, 1, 22.0);
+    }
+    require(filter.last_lateral_accel_mps2() < -1.2 &&
+            filter.last_accel_shift_m() < -0.015 &&
+            filter.last_accel_shift_m() >= -0.04 - 1e-12,
+            "turnaround deceleration must produce bounded negative shift");
+
+    // 3. 极大跳变必须被硬限幅在 ±max_shift_m（±4 cm），且换目标 generation 时清零。
+    const auto ts_spike = ts_acc + std::chrono::milliseconds(10);
+    (void)filter.apply(make_target(-50.0), ts_spike, 1, 10.0);
+    require(std::abs(filter.last_accel_shift_m()) <= 0.04 + 1e-12,
+            "accel feedforward shift must respect max_shift_m clamp");
+
+    const auto ts_new_gen = ts_spike + std::chrono::milliseconds(10);
+    (void)filter.apply(make_target(0.5), ts_new_gen, 2, 22.0);
+    require(std::abs(filter.last_lateral_accel_mps2()) < 1e-12 &&
+            std::abs(filter.last_accel_shift_m()) < 1e-12,
+            "new target generation must reset lateral accel estimator");
+}
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -318,5 +371,6 @@ int main(int argc, char ** argv)
     test_empty_target_core(argv[1]);
     test_tracking_matches_reference(argv[1]);
     test_async_debug_display_nonblocking_and_keys();
+    test_lateral_accel_feedforward();
     return 0;
 }
