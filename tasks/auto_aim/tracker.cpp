@@ -1769,6 +1769,17 @@ bool Tracker::update_target(
           continue;
         }
         const auto & quad = predicted_quads[static_cast<std::size_t>(id)];
+        // 极限大斜角侧板（>~69°）的左右预测灯条在图像上几乎重合，单灯条容易每帧在
+        // left/right 间横跳并产生极大 yaw 雅可比拖拽 ω；跳过此类左右歧义侧板。
+        const cv::Point2f pred_left_center = 0.5F * (quad[0] + quad[3]);
+        const cv::Point2f pred_right_center = 0.5F * (quad[1] + quad[2]);
+        const double pred_bar_len =
+          0.5 * (cv::norm(quad[0] - quad[3]) + cv::norm(quad[1] - quad[2]));
+        const double pred_width_px = cv::norm(pred_right_center - pred_left_center);
+        if (!std::isfinite(pred_bar_len) || pred_bar_len <= 1e-3 ||
+            pred_width_px < 0.85 * pred_bar_len) {
+          continue;
+        }
         for (const bool is_left : {true, false}) {
           const std::size_t top_index = is_left ? 0 : 1;
           const std::size_t bottom_index = is_left ? 3 : 2;
