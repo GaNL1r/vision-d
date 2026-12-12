@@ -966,18 +966,32 @@ bool Target::update_uvl_bars(
 
       constexpr double kManeuverGate = 1.00;
       constexpr double kMaxPlanarQScale = 40.0;
+      constexpr double kMaxSpinningPlanarQScale = 3.0;
       constexpr double kMaxYawQScale = 20.0;
       const double severity = std::max(
         uvl_innovation_bias_ema_.norm(), uvl_normalized_nis_ema_);
       // 前哨站为固定匀速旋转体，不触发平面平移或角速度机动 Q 放大。
       if (this->name != ArmorName::outpost && severity > kManeuverGate) {
         const double excess = severity / kManeuverGate - 1.0;
-        const double target_scale = std::clamp(
-          1.0 + 40.0 * excess, 1.0, kMaxPlanarQScale);
-        planar_q_scale_ = std::max(planar_q_scale_, target_scale);
         const double yaw_target_scale = std::clamp(
           1.0 + 20.0 * excess, 1.0, kMaxYawQScale);
         yaw_q_scale_ = std::max(yaw_q_scale_, yaw_target_scale);
+
+        // 高速旋转目标（|ω| > 2.5 rad/s）在原地变速时，宽度/相位残差会抬高 severity；
+        // 若盲目把 planar_q_scale_ 放到 40x，EKF 会把转速变化泄成 ±1~3 m/s 虚假平移速度引起跳变。
+        // 仅当目标确实在平移或位置残差显著主导宽度残差时，才放开 40x 平移 Q 放大。
+        const double abs_omega = std::abs(ekf_.x[kYawRate]);
+        const double planar_speed = std::hypot(ekf_.x[kVcx], ekf_.x[kVcy]);
+        const double pos_bias = uvl_innovation_bias_ema_.head<3>().norm();
+        const double width_bias = std::abs(uvl_innovation_bias_ema_[3]);
+        const bool translation_dominated =
+          abs_omega <= 2.5 || planar_speed > 0.6 ||
+          (pos_bias > 1.5 * width_bias && pos_bias > 1.2);
+        const double planar_cap =
+          translation_dominated ? kMaxPlanarQScale : kMaxSpinningPlanarQScale;
+        const double target_scale = std::clamp(
+          1.0 + (translation_dominated ? 40.0 : 3.0) * excess, 1.0, planar_cap);
+        planar_q_scale_ = std::max(planar_q_scale_, target_scale);
       }
     }
   }
