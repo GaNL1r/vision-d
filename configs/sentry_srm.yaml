@@ -164,11 +164,11 @@ tracker_max_prediction_gap: 0.15 # s，需高于 0.1 s 告警阈值；间隔超�
 #####-----aimer参数-----#####
 yaw_offset: -1 # degree -2.5
 pitch_offset: -1.3  # degree 2
-comming_angle: 60 # degree
-leaving_angle: 20 # degree
+comming_angle: 65 # degree；65+30=95° > 90°，消除四板高速选板死区
+leaving_angle: 30 # degree
 left_yaw_offset: -1
 right_yaw_offset: -0.6
-decision_speed: 10 # rad/s
+decision_speed: 14 # rad/s；避开 3.5~10 rad/s 变速靶峰值区间，避免中途切模式抽搐
 aim_lateral_velocity_tau_ms: 25 # ms；仅平滑瞄准预测的横向速度，0 为关闭
 aim_lateral_accel_ff_gain: 1.0 # 折返切向加速度前馈增益（0 关闭）；按 ½·a·t_fly² 补偿
 aim_lateral_accel_tau_ms: 80.0 # ms；切向加速度 EMA 平滑时间常数

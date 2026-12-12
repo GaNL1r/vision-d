@@ -87,9 +87,11 @@ private:
   double ballistic_gravity_ = 9.7833;
   // 跨帧选板锁只由本帧最终有效的预测结果更新。
   int lock_id_ = -1;
+  bool high_speed_mode_ = false;
   double decision_speed_;
 
-  AimPoint choose_aim_point(const Target & target, int & lock_id) const;
+  AimPoint choose_aim_point(
+    const Target & target, int & lock_id, bool use_high_speed_mode) const;
 };
 
 }  // namespace auto_aim

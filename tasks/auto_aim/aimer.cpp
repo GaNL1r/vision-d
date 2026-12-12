@@ -67,6 +67,7 @@ io::Command Aimer::aim_impl(
   if (targets.empty()) {
     // 目标丢失后清除旧锁，避免下一辆车继承上一次的选板 ID。
     lock_id_ = -1;
+    high_speed_mode_ = false;
     return {false, false, 0, 0};
   }
   if (!allow_legacy_speed_fallback &&
@@ -76,9 +77,17 @@ io::Command Aimer::aim_impl(
   }
   auto target = targets.front();
 
-  // 高速标记只服务于选板策略；它不再决定一个人为指定的预测延迟。
+  // 高速标记只服务于选板策略；带 1.5 rad/s 迟滞防止变速靶在 decision_speed 附近反复横跳切板。
+  constexpr double kHighSpeedExitHysteresisRadS = 1.5;
   const auto angular_speed = std::abs(target.ekf_x()[7]);
-  debug_high_speed_mode = angular_speed > decision_speed_;
+  if (high_speed_mode_) {
+    if (angular_speed < std::max(0.0, decision_speed_ - kHighSpeedExitHysteresisRadS)) {
+      high_speed_mode_ = false;
+    }
+  } else if (angular_speed > decision_speed_) {
+    high_speed_mode_ = true;
+  }
+  debug_high_speed_mode = high_speed_mode_;
   const auto aim_start = std::chrono::steady_clock::now();
   debug_delay_time = to_now ? tools::delta_time(aim_start, timestamp) : 0.0;
 
@@ -102,7 +111,7 @@ io::Command Aimer::aim_impl(
 
   // 当前时刻的瞄点仅用于估算飞行时间，不改变跨帧选板锁。
   int preview_lock_id = lock_id_;
-  auto aim_point0 = choose_aim_point(target, preview_lock_id);
+  auto aim_point0 = choose_aim_point(target, preview_lock_id, high_speed_mode_);
   debug_aim_point = aim_point0;
   if (!aim_point0.valid) {
     // tools::logger()->debug("Invalid aim_point0.");
@@ -168,7 +177,7 @@ io::Command Aimer::aim_impl(
     AimPoint aim_point;
     if (fixed_armor_id < 0) {
       int candidate_lock_id = lock_id_;
-      aim_point = choose_aim_point(iteration_target, candidate_lock_id);
+      aim_point = choose_aim_point(iteration_target, candidate_lock_id, high_speed_mode_);
       if (!aim_point.valid || aim_point.armor_id < 0) {
         debug_aim_point = aim_point;
         return {false, false, 0, 0};
@@ -246,10 +255,11 @@ io::Command Aimer::aim(
 
 AimPoint Aimer::preview_aim_point(const Target & target, int & preview_lock_id) const
 {
-  return choose_aim_point(target, preview_lock_id);
+  return choose_aim_point(target, preview_lock_id, high_speed_mode_);
 }
 
-AimPoint Aimer::choose_aim_point(const Target & target, int & lock_id) const
+AimPoint Aimer::choose_aim_point(
+  const Target & target, int & lock_id, bool use_high_speed_mode) const
 {
   Eigen::VectorXd ekf_x = target.ekf_x();
   std::vector<Eigen::Vector4d> armor_xyza_list = target.armor_xyza_list();
@@ -270,8 +280,8 @@ AimPoint Aimer::choose_aim_point(const Target & target, int & lock_id) const
   }
 
   // 不考虑小陀螺
-  // x[7] 是角速度，x[8] 是旋转半径；低速时使用普通装甲板选择策略。
-  if (std::abs(ekf_x[7]) <= decision_speed_ && target.name != ArmorName::outpost) {
+  // x[7] 是角速度，x[8] 是旋转半径；低速时使用普通装甲板选择策略（由带迟滞的 use_high_speed_mode 决定）。
+  if (!use_high_speed_mode && target.name != ArmorName::outpost) {
     // 选择在可射击范围内的装甲板
     std::vector<int> id_list;
     for (int i = 0; i < armor_num; i++) {
