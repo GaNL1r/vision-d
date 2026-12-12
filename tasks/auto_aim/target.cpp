@@ -24,6 +24,26 @@ constexpr Eigen::Index kYawRate = 7;
 constexpr Eigen::Index kRadius = 8;
 constexpr Eigen::Index kRadiusDelta = 9;
 constexpr Eigen::Index kHeightDelta = 10;
+
+double armor_local_z(const Eigen::VectorXd & x, int armor_num, auto_aim::ArmorName name, int id)
+{
+  if (armor_num == 4 && (id == 1 || id == 3)) return x[kHeightDelta];
+  if (name == auto_aim::ArmorName::outpost && armor_num == 3) {
+    if (id == 1) return x[kRadiusDelta];
+    if (id == 2) return x[kHeightDelta];
+  }
+  return 0.0;
+}
+
+Eigen::Index armor_local_z_col(int armor_num, auto_aim::ArmorName name, int id)
+{
+  if (armor_num == 4 && (id == 1 || id == 3)) return kHeightDelta;
+  if (name == auto_aim::ArmorName::outpost && armor_num == 3) {
+    if (id == 1) return kRadiusDelta;
+    if (id == 2) return kHeightDelta;
+  }
+  return -1;
+}
 constexpr Eigen::Index kRotY = 11;
 constexpr Eigen::Index kRotX = 12;
 
@@ -195,7 +215,12 @@ Target::Target(
   const Eigen::VectorXd & ypr = armor.ypr_in_world;
 
   const Eigen::Matrix3d armor_rotation = rotation_from_ypr(ypr);
-  const Eigen::Matrix3d car_rotation = armor_rotation * armor_mount_rotation(name).transpose();
+  Eigen::Matrix3d car_rotation = armor_rotation * armor_mount_rotation(name).transpose();
+  if (name == ArmorName::outpost) {
+    // 前哨站竖直固定于地面，建轨剥离远距单帧 PnP 的 roll/pitch 噪声，仅保留纯水平 yaw。
+    const double car_yaw = tools::eulers(car_rotation, 2, 1, 0)[0];
+    car_rotation = Eigen::AngleAxisd(car_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  }
   const Eigen::Vector3d center = xyz + car_rotation * Eigen::Vector3d(r, 0.0, 0.0);
 
   // 13 维状态沿用旧索引；三个 SO(3) 旋转向量分量映射到 [x12, x11, x6]。
@@ -578,6 +603,11 @@ bool Target::update_uvl_bars(
   }
 
   const auto prior_ekf = ekf_;
+  const bool outpost_converged = (name == ArmorName::outpost && this->convergened());
+  const double outpost_center_yaw =
+    outpost_converged ? std::atan2(prior_ekf.x[kCy], prior_ekf.x[kCx]) : 0.0;
+  constexpr double kOutpostMaxObliqueRad = 45.0 * CV_PI / 180.0;
+  constexpr double kOutpostFactorNisGate = 25.0;
   std::vector<tools::ErrorStateObservation> factors;
   factors.reserve(observations.size());
   std::vector<bool> included_factors;
@@ -592,6 +622,25 @@ bool Target::update_uvl_bars(
         !std::isfinite(bottom.x) || !std::isfinite(bottom.y)) {
       if (update_trace != nullptr) update_trace->reject_reason = "invalid_observation";
       return false;
+    }
+
+    // 前哨站收敛后，大斜角侧板外侧灯条易被前哨站壳体半遮挡；跳过更新避免污染距离与 NIS。
+    if (outpost_converged) {
+      const auto predicted_xyza = armor_xyza(id);
+      const double oblique_rad = std::abs(tools::limit_rad(predicted_xyza[3] - outpost_center_yaw));
+      if (oblique_rad > kOutpostMaxObliqueRad) {
+        if (update_trace != nullptr) {
+          UVLFactorTrace skipped_trace;
+          skipped_trace.armor_id = id;
+          skipped_trace.is_left = observation.is_left;
+          skipped_trace.independent = observation.independent;
+          skipped_trace.rejected_by_nis_gate = true;
+          skipped_trace.reject_reason = "outpost_oblique_occluded";
+          update_trace->uvl_factors.push_back(skipped_trace);
+        }
+        included_factors.push_back(false);
+        continue;
+      }
     }
 
     tools::ErrorStateObservation factor;
@@ -610,6 +659,9 @@ bool Target::update_uvl_bars(
     const double cos_local_yaw = std::cos(local_yaw);
     const double sin_local_yaw = std::sin(local_yaw);
     const bool use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
+    const Eigen::Index local_z_col = armor_local_z_col(armor_num_, name, id);
+    const int cur_armor_num = armor_num_;
+    const ArmorName cur_name = name;
     Eigen::Matrix3d local_z_rot;
     local_z_rot << cos_local_yaw, -sin_local_yaw, 0.0,
                    sin_local_yaw,  cos_local_yaw, 0.0,
@@ -624,11 +676,12 @@ bool Target::update_uvl_bars(
         return points_to_uvl(top_px, bottom_px);
       };
 
-    const auto eval_predict = [project_pose, cos_local_yaw, sin_local_yaw, use_l_h, local_rotation](
+    const auto eval_predict = [project_pose, cos_local_yaw, sin_local_yaw, use_l_h,
+                               cur_armor_num, cur_name, id, local_rotation](
         const Eigen::VectorXd & state) -> Eigen::VectorXd {
         const Eigen::Matrix3d car_rot = so3_exp(rotation_vector(state));
         const double radius = use_l_h ? state[kRadius] + state[kRadiusDelta] : state[kRadius];
-        const double local_z = use_l_h ? state[kHeightDelta] : 0.0;
+        const double local_z = armor_local_z(state, cur_armor_num, cur_name, id);
         const Eigen::Vector3d local_pos(
           -radius * cos_local_yaw, -radius * sin_local_yaw, local_z);
         const Eigen::Vector3d xyz =
@@ -636,7 +689,8 @@ bool Target::update_uvl_bars(
         return Eigen::VectorXd(project_pose(xyz, car_rot * local_rotation));
       };
 
-    const auto eval_jacobian = [project_pose, cos_local_yaw, sin_local_yaw, use_l_h, local_rotation](
+    const auto eval_jacobian = [project_pose, cos_local_yaw, sin_local_yaw, use_l_h,
+                                local_z_col, cur_armor_num, cur_name, id, local_rotation](
         const Eigen::VectorXd & state) -> Eigen::MatrixXd {
         // 速度列（vx,vy,vz,wz）及偶数板的 (l,h) 列对单帧静态投影偏导恒为零；
         // 仅对有效几何/姿态列求中心差分，并复用名义旋转矩阵避免重复 SO(3) exp/log。
@@ -644,7 +698,7 @@ bool Target::update_uvl_bars(
         const Eigen::Matrix3d car_rot = so3_exp(rotation_vector(state));
         const Eigen::Vector3d center(state[kCx], state[kCy], state[kCz]);
         const double radius = use_l_h ? state[kRadius] + state[kRadiusDelta] : state[kRadius];
-        const double local_z = use_l_h ? state[kHeightDelta] : 0.0;
+        const double local_z = armor_local_z(state, cur_armor_num, cur_name, id);
         const Eigen::Vector3d local_pos(
           -radius * cos_local_yaw, -radius * sin_local_yaw, local_z);
         const Eigen::Vector3d nominal_xyz = center + car_rot * local_pos;
@@ -684,9 +738,11 @@ bool Target::update_uvl_bars(
           project_pose(nominal_xyz - dr_world, nominal_armor_rot));
         if (use_l_h) {
           jacobian.col(kRadiusDelta) = jacobian.col(kRadius);
+        }
+        if (local_z_col >= 0) {
           const Eigen::Vector3d dh_world = car_rot * Eigen::Vector3d(0.0, 0.0, epsilon);
           assign_column(
-            kHeightDelta,
+            local_z_col,
             project_pose(nominal_xyz + dh_world, nominal_armor_rot),
             project_pose(nominal_xyz - dh_world, nominal_armor_rot));
         }
@@ -721,7 +777,7 @@ bool Target::update_uvl_bars(
     factor_trace.armor_id = id;
     factor_trace.is_left = observation.is_left;
     factor_trace.independent = observation.independent;
-    const bool needs_nis = update_trace != nullptr ||
+    const bool needs_nis = update_trace != nullptr || outpost_converged ||
       (observation.independent && independent_factor_nis_gate > 0.0);
     bool has_cached_prior = false;
     Eigen::VectorXd cached_prior_predicted;
@@ -771,12 +827,16 @@ bool Target::update_uvl_bars(
       factor.predict = eval_predict;
       factor.jacobian = eval_jacobian;
     }
-    const bool rejected_by_nis_gate = observation.independent &&
+    const bool rejected_by_independent_nis = observation.independent &&
       independent_factor_nis_gate > 0.0 && factor_trace.valid &&
       factor_trace.nis > independent_factor_nis_gate;
+    const bool rejected_by_outpost_nis = outpost_converged && factor_trace.valid &&
+      factor_trace.nis > kOutpostFactorNisGate;
+    const bool rejected_by_nis_gate = rejected_by_independent_nis || rejected_by_outpost_nis;
     if (rejected_by_nis_gate) {
       factor_trace.rejected_by_nis_gate = true;
-      factor_trace.reject_reason = "independent_factor_nis";
+      factor_trace.reject_reason = rejected_by_outpost_nis
+        ? "outpost_factor_nis" : "independent_factor_nis";
     }
     if (update_trace != nullptr) update_trace->uvl_factors.push_back(factor_trace);
     included_factors.push_back(!rejected_by_nis_gate);
@@ -801,9 +861,12 @@ bool Target::update_uvl_bars(
   const bool angular_velocity_limit_exceeded = max_abs_angular_velocity &&
     (!std::isfinite(ekf_.x[kYawRate]) ||
      std::abs(ekf_.x[kYawRate]) > *max_abs_angular_velocity);
+  const bool outpost_heights_ok =
+    (name == ArmorName::outpost && armor_num_ == 3)
+      ? (std::abs(ekf_.x[9]) < 0.35 && std::abs(ekf_.x[10]) < 0.35)
+      : (ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5);
   const bool geometry_limit_exceeded =
-    !(ekf_.x[8] > 0.05 && ekf_.x[8] < 0.5 &&
-      ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5);
+    !(ekf_.x[8] > 0.05 && ekf_.x[8] < 0.5 && outpost_heights_ok);
   if (!ekf_.x.allFinite() || !ekf_.P.allFinite() ||
       angular_velocity_limit_exceeded || geometry_limit_exceeded) {
     // 拒绝联合 UVL 更新时同时恢复状态与协方差，不能让越界几何污染下一帧。
@@ -899,7 +962,8 @@ bool Target::update_uvl_bars(
       constexpr double kMaxPlanarQScale = 40.0;
       const double severity = std::max(
         uvl_innovation_bias_ema_.norm(), uvl_normalized_nis_ema_);
-      if (severity > kManeuverGate) {
+      // 前哨站为固定旋转体，不触发平面平移机动 Q 放大。
+      if (this->name != ArmorName::outpost && severity > kManeuverGate) {
         const double excess = severity / kManeuverGate - 1.0;
         const double target_scale = std::clamp(
           1.0 + 40.0 * excess, 1.0, kMaxPlanarQScale);
@@ -1271,7 +1335,7 @@ Eigen::Vector4d Target::armor_xyza(int id) const
   const double sin_yaw = std::sin(local_yaw);
   const bool use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
   const double radius = use_l_h ? ekf_.x[8] + ekf_.x[9] : ekf_.x[8];
-  const double local_z = use_l_h ? ekf_.x[10] : 0.0;
+  const double local_z = armor_local_z(ekf_.x, armor_num_, name, id);
   const Eigen::Vector3d xyz =
     Eigen::Vector3d(ekf_.x[0], ekf_.x[2], ekf_.x[4]) +
     car_rotation * Eigen::Vector3d(-radius * cos_yaw, -radius * sin_yaw, local_z);
@@ -1299,7 +1363,7 @@ std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
     const double sin_yaw = std::sin(local_yaw);
     const bool use_l_h = (armor_num_ == 4) && (i == 1 || i == 3);
     const double radius = use_l_h ? ekf_.x[8] + ekf_.x[9] : ekf_.x[8];
-    const double local_z = use_l_h ? ekf_.x[10] : 0.0;
+    const double local_z = armor_local_z(ekf_.x, armor_num_, name, i);
     const Eigen::Vector3d xyz =
       center + car_rotation * Eigen::Vector3d(-radius * cos_yaw, -radius * sin_yaw, local_z);
     Eigen::Matrix3d local_z_rot;
@@ -1316,7 +1380,9 @@ std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 bool Target::diverged() const
 {
   auto r_ok = ekf_.x[8] > 0.05 && ekf_.x[8] < 0.5;//判断r是否在合理范围内
-  auto l_ok = ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5;//l是两组装甲板的半径差值，所以r+l也在合理范围内
+  auto l_ok = (name == ArmorName::outpost && armor_num_ == 3)
+    ? (std::abs(ekf_.x[9]) < 0.35 && std::abs(ekf_.x[10]) < 0.35)
+    : (ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5);
 
   if (r_ok && l_ok) return false;
 
@@ -1344,7 +1410,7 @@ Eigen::Vector3d Target::h_armor_xyz(const Eigen::VectorXd & x, int id) const
   const double local_yaw = id * 2.0 * CV_PI / armor_num_;
   const bool use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
   const double radius = use_l_h ? x[8] + x[9] : x[8];
-  const double local_z = use_l_h ? x[10] : 0.0;
+  const double local_z = armor_local_z(x, armor_num_, name, id);
   const Eigen::Vector3d local_position(
     -radius * std::cos(local_yaw), -radius * std::sin(local_yaw), local_z);
   return Eigen::Vector3d(x[0], x[2], x[4]) + so3_exp(rotation_vector(x)) * local_position;
@@ -1384,7 +1450,7 @@ Eigen::MatrixXd Target::h_jacobian(const Eigen::VectorXd & x, int id) const
   const double sin_yaw = std::sin(local_yaw);
   const bool use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
   const double radius = use_l_h ? x[kRadius] + x[kRadiusDelta] : x[kRadius];
-  const double local_z = use_l_h ? x[kHeightDelta] : 0.0;
+  const double local_z = armor_local_z(x, armor_num_, name, id);
   const Eigen::Vector3d local_pos(-radius * cos_yaw, -radius * sin_yaw, local_z);
   const Eigen::Vector3d nominal_xyz = center + car_rot * local_pos;
   const Eigen::Vector3d nominal_ypd = tools::xyz2ypd(nominal_xyz);
@@ -1421,8 +1487,11 @@ Eigen::MatrixXd Target::h_jacobian(const Eigen::VectorXd & x, int id) const
   jacobian.block<3, 1>(0, kRadius) = ypd_diff(nominal_xyz + dr_world, nominal_xyz - dr_world);
   if (use_l_h) {
     jacobian.block<3, 1>(0, kRadiusDelta) = jacobian.block<3, 1>(0, kRadius);
+  }
+  const Eigen::Index local_z_col = armor_local_z_col(armor_num_, name, id);
+  if (local_z_col >= 0) {
     const Eigen::Vector3d dh_world = car_rot * Eigen::Vector3d(0.0, 0.0, epsilon);
-    jacobian.block<3, 1>(0, kHeightDelta) = ypd_diff(nominal_xyz + dh_world, nominal_xyz - dh_world);
+    jacobian.block<3, 1>(0, local_z_col) = ypd_diff(nominal_xyz + dh_world, nominal_xyz - dh_world);
   }
 
   const double cos_eps = std::cos(epsilon);

@@ -302,8 +302,9 @@ AimPoint Aimer::choose_aim_point(const Target & target, int & lock_id) const
 
   double coming_angle, leaving_angle;
   if (target.name == ArmorName::outpost) {
-    coming_angle = 70 / 57.3;
-    leaving_angle = 30 / 57.3;
+    // 前哨站三板间隔 120°，85°+40°=125° 消除切板死区，避免 Aimer 周期性断控 140ms。
+    coming_angle = 85 / 57.3;
+    leaving_angle = 40 / 57.3;
   } else {
     coming_angle = comming_angle_;
     leaving_angle = leaving_angle_;

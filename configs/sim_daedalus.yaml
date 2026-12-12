@@ -3,7 +3,8 @@
 enemy_color: "blue"
 
 #####-----神经网络参数-----#####
-yolo_name: yolov8
+# yolo_name: yolov8
+yolo_name: yolo11
 infer_workers: 1
 infer_mode: latency
 classify_model: assets/tiny_resnet.onnx
@@ -12,7 +13,7 @@ yolov8_model_path: assets/yolov8.xml
 yolov5_model_path: assets/yolov5.xml
 device: CPU
 classifier_gamma: 0.5
-min_confidence: 0.5
+min_confidence: 0.4
 use_traditional: true
 
 #####-----ROI-----#####
@@ -46,7 +47,7 @@ outpost_radius: 0.2765 # m
 base_radius: 0.3205 # m
 standard_radius: 0.22 # m
 balance_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1, 0.25, 0.25]
-outpost_initial_covariance_diagonal: [1, 64, 1, 64, 1, 81, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
+outpost_initial_covariance_diagonal: [1, 1e-6, 1, 1e-6, 1, 1e-6, 0.4, 100, 1e-4, 0.04, 0.04, 1e-4, 1e-4]
 base_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
 standard_initial_position_variance: 1.0 # m²
 standard_initial_velocity_variance: 64.0 # (m/s)²
@@ -69,7 +70,7 @@ standard_translation_acceleration_variance: 100.0 # m²/s⁴
 standard_angular_acceleration_variance: 400.0 # rad²/s⁴
 balance_translation_acceleration_variance: 100.0 # m²/s⁴
 balance_angular_acceleration_variance: 400.0 # rad²/s⁴
-outpost_translation_acceleration_variance: 10.0 # m²/s⁴
+outpost_translation_acceleration_variance: 1e-6 # m²/s⁴，前哨站无平移运动
 outpost_angular_acceleration_variance: 0.1 # rad²/s⁴
 base_translation_acceleration_variance: 100.0 # m²/s⁴
 base_angular_acceleration_variance: 400.0 # rad²/s⁴
@@ -80,7 +81,7 @@ esekf_iter_num: 5
 # 往返折返等持续高加速度机动由 Target 持续同向残差/NIS 检测自动放大倍率（最高 30x）接管。
 qxyz_common: [30.0, 30.0, 0.05]
 qyaw_common: 3.0
-qxyz_output: [1.0, 1.0, 1.0]
+qxyz_output: [1e-6, 1e-6, 1e-6]
 qyaw_output: 0.01
 q_r: 0.0000001
 q_h: 0.0000001

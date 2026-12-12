@@ -103,7 +103,7 @@ outpost_radius: 0.2765 # m
 base_radius: 0.3205 # m
 standard_radius: 0.22 # m，沿用同车 SRM 实测值
 balance_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1, 0.25, 0.25]
-outpost_initial_covariance_diagonal: [1, 64, 1, 64, 1, 81, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
+outpost_initial_covariance_diagonal: [1, 1e-6, 1, 1e-6, 1, 1e-6, 0.4, 100, 1e-4, 0.04, 0.04, 1e-4, 1e-4]
 base_initial_covariance_diagonal: [1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0, 0.25, 0.25]
 standard_initial_position_variance: 1.0 # m²
 standard_initial_velocity_variance: 64.0 # (m/s)²
@@ -125,7 +125,7 @@ standard_translation_acceleration_variance: 100.0 # m²/s⁴
 standard_angular_acceleration_variance: 400.0 # rad²/s⁴
 balance_translation_acceleration_variance: 100.0 # m²/s⁴
 balance_angular_acceleration_variance: 400.0 # rad²/s⁴
-outpost_translation_acceleration_variance: 10.0 # m²/s⁴
+outpost_translation_acceleration_variance: 1e-6 # m²/s⁴，前哨站无平移运动
 outpost_angular_acceleration_variance: 0.1 # rad²/s⁴
 base_translation_acceleration_variance: 100.0 # m²/s⁴
 base_angular_acceleration_variance: 400.0 # rad²/s⁴
@@ -137,7 +137,7 @@ esekf_iter_num: 5
 # 与仿真 90 FPS 下的 30.0 等效，保证静止/巡航平滑；急刹折返时由持续机动检测器（最高 40x）接管。
 qxyz_common: [80.0, 80.0, 0.1] # 车体系平移加速度噪声方差
 qyaw_common: 30.0 # rad²/s⁴
-qxyz_output: [1.0, 1.0, 1.0] # 前哨站车体系平移加速度噪声方差
+qxyz_output: [1e-6, 1e-6, 1e-6] # 前哨站固定无平移，严禁吸收虚假速度
 qyaw_output: 0.01 # rad²/s⁴
 q_r: 0.0000001
 q_h: 0.0000001

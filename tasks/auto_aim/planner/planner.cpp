@@ -780,7 +780,8 @@ void Planner::prepare_tx_yaw(
     constexpr double kRadPerDegree = 3.14159265358979323846 / 180.0;
     constexpr double kSpikeGate = 0.5 * kRadPerDegree;
     constexpr double kRecoveryStep = 0.15 * kRadPerDegree;
-    constexpr double kMaxGapSeconds = 0.15;
+    // 超过 50 ms 断流不再把大 dt 代入单步 TX MPC（避免 0.5*a*dt^2 甩飞），改按当前反馈重建线。
+    constexpr double kMaxGapSeconds = 0.05;
     constexpr double kPositionGain = 0.25;
     constexpr double kVelocityGain = 0.10;
     // 预览窗口由 YAML 设置；缺省 10 步，即 100 ms。

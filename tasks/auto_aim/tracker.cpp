@@ -431,8 +431,9 @@ void Tracker::configure_observation_model(Target & target) const
     uvl_sigma_angle_, uvl_sigma_px_by_length_ratio_,
     uvl_sigma_length_by_length_ratio_);
   if (target.name == ArmorName::outpost) {
+    // 前哨站为固定三板旋转体，抑制车身 roll/pitch 随机游走。
     target.set_awakening_process_noise(
-      qxyz_output_, qyaw_output_, q_radius_, q_height_, q_wpr_);
+      qxyz_output_, qyaw_output_, q_radius_, q_height_, 1e-6);
   } else {
     target.set_awakening_process_noise(
       qxyz_common_, qyaw_common_, q_radius_, q_height_, q_wpr_);
