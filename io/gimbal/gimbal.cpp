@@ -496,7 +496,17 @@ void Gimbal::read_thread()
     const auto read_started_at = std::chrono::steady_clock::now();
     std::size_t received = 0;
     try {
-      received = serial_.read(bytes.data(), bytes.size());
+      // 单帧反馈包长度为 30 字节（含 2B 长度前缀 + 22B 云台 + 6B 弹速）；
+      // 之前固定 read(128) 会把 4~5 帧攒成 4~6 ms 才返回，造成高速甩头时的姿态阶梯跳变。
+      // 改为有缓冲字节立即读出、无字节时仅等待 1 帧（30 字节），将姿态采样间隔压到 ~1 ms。
+      constexpr std::size_t kSingleFeedbackPacketBytes =
+        sizeof(std::int16_t) + sizeof(std::int16_t) + sizeof(GimbalToVision) +
+        sizeof(std::int16_t) + sizeof(ShootToVision);
+      const std::size_t avail = serial_.available();
+      const std::size_t want = avail > 0
+        ? std::min(avail, bytes.size())
+        : std::min(kSingleFeedbackPacketBytes, bytes.size());
+      received = serial_.read(bytes.data(), want);
     } catch (const std::exception &) {
       error_count++;
       feedback_parser_.clear();

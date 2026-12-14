@@ -103,5 +103,24 @@ int main()
   require(std::abs(red_tilt_deg - (-5.0)) < 1.5,
     "red lightbar PCA axis tilt must match -5 deg within 1.5 deg");
 
+  // 4. 验证高分辨率 1440x1080 2x 步长粗检 + 原图亚像素精修同样精确。
+  cv::Mat hires(1080, 1440, CV_8UC3, cv::Scalar(10, 10, 10));
+  draw_bar(hires, {520.3F, 540.7F}, 34.0, 5.5, 4.0, cv::Scalar(225, 25, 15));
+  draw_bar(hires, {900.6F, 540.2F}, 28.0, 5.0, -7.0, cv::Scalar(15, 25, 225));
+  draw_bar(hires, {1100.0F, 540.0F}, 30.0, 5.0, 0.0, cv::Scalar(245, 245, 245));
+  cv::GaussianBlur(hires, hires, cv::Size(5, 5), 1.0);
+  const auto hires_lbs = detector.detect_lightbars(hires);
+  require(hires_lbs.size() == 2,
+    "1440x1080 strided coarse + full-res subpixel must detect 2 bars and reject glare");
+  auto hit = hires_lbs.begin();
+  const auto & hb = *hit++;
+  const auto & hr = *hit++;
+  require(std::abs(hb.center.x - 520.3F) < 0.5F && std::abs(hb.center.y - 540.7F) < 0.5F &&
+          std::abs(hb.length - 34.0) < 0.8,
+    "1440x1080 blue lightbar must retain full-resolution sub-pixel accuracy");
+  require(std::abs(hr.center.x - 900.6F) < 0.5F && std::abs(hr.center.y - 540.2F) < 0.5F &&
+          std::abs(hr.length - 28.0) < 0.8,
+    "1440x1080 red lightbar must retain full-resolution sub-pixel accuracy");
+
   return 0;
 }

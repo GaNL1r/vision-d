@@ -15,6 +15,25 @@ double elapsed_ms(std::chrono::steady_clock::time_point started_at)
     return std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started_at).count();
 }
+
+// UDP 曲线统一按“抬头为正(+)、低头为负(-)”输出，便于在 PlotJuggler 中与 rx_feedback_pitch_deg
+// 和 gimbal_pitch_deg 直接叠图对比；JSONL 原始日志字段保持右手系不变以兼容离线回放脚本。
+bool should_negate_for_udp_pitch_up(const std::string & key)
+{
+    return key == "cmd_pitch_deg" ||
+           key == "aimer_pitch_deg" ||
+           key == "planner_pitch_deg" ||
+           key == "planner_pitch_100ms_deg" ||
+           key == "planner_target_pitch_deg" ||
+           key == "planner_target_pitch_100ms_deg" ||
+           key == "planner_command_target_pitch_deg" ||
+           key == "cmd_pitch_vel_deg_s" ||
+           key == "cmd_pitch_vel_unscaled_deg_s" ||
+           key == "cmd_pitch_acc_deg_s2" ||
+           key == "cmd_pitch_acc_unscaled_deg_s2" ||
+           key == "planner_pitch_vel_rad_s" ||
+           key == "planner_pitch_acc_rad_s2";
+}
 }  // namespace
 
 FrameTelemetrySink::FrameTelemetrySink(
@@ -39,7 +58,11 @@ void FrameTelemetrySink::emit(
             if (it.value().is_boolean()) {
                 curves[it.key()] = it.value().get<bool>() ? 1 : 0;
             } else if (it.value().is_number()) {
-                curves[it.key()] = it.value();
+                if (should_negate_for_udp_pitch_up(it.key())) {
+                    curves[it.key()] = -it.value().get<double>();
+                } else {
+                    curves[it.key()] = it.value();
+                }
             }
         }
         plotter_->plot(std::move(curves));
