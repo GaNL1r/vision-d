@@ -37,6 +37,7 @@ private:
   double max_side_ratio_;
   double min_confidence_;
   double max_rectangular_error_;
+  double min_lightbar_color_diff_ = 18.0;
 
   bool debug_;
   bool single_lightbar_detection_enabled_;
@@ -44,6 +45,8 @@ private:
 
   // 利用PCA回归角点，参考自https://github.com/CSU-FYT-Vision/FYT2024_vision
   void lightbar_points_corrector(Lightbar & lightbar, const cv::Mat & gray_img) const;
+  // 基于主色通道亮度加权 PCA 与一维轴向半峰（FWHM）精修灯条亚像素中心、倾角与端点。
+  void refine_lightbar_subpixel(Lightbar & lightbar, const cv::Mat & bgr_img) const;
 
   bool check_geometry(const Lightbar & lightbar) const;
   bool check_geometry(const Armor & armor) const;

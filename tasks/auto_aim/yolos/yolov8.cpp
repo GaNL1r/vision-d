@@ -62,10 +62,16 @@ YOLOV8::YOLOV8(
     const auto hint = performance_mode_ == YoloPerformanceMode::Throughput
       ? ov::hint::PerformanceMode::THROUGHPUT
       : ov::hint::PerformanceMode::LATENCY;
-    compiled_model_ = std::make_shared<ov::CompiledModel>(core_.compile_model(
-      model, device_, ov::hint::performance_mode(hint)));
+    ov::AnyMap compile_properties{ov::hint::performance_mode(hint)};
+    if (device_.rfind("GPU", 0) == 0) {
+      // Intel 核显显式启用 FP16 推理，避免非量化层回退 FP32 拖慢吞吐。
+      compile_properties.emplace(ov::hint::inference_precision(ov::element::f16));
+    }
+    compiled_model_ = std::make_shared<ov::CompiledModel>(
+      core_.compile_model(model, device_, compile_properties));
   }
   infer_request_ = compiled_model_->create_infer_request();
+  input_buffer_ = cv::Mat(416, 416, CV_8UC3, cv::Scalar(0, 0, 0));
 }
 
 std::unique_ptr<YOLOBase> YOLOV8::create_worker() const
@@ -106,11 +112,15 @@ std::list<Armor> YOLOV8::detect(const cv::Mat & raw_img, int frame_count)
   auto h = static_cast<int>(bgr_img.rows * scale);
   auto w = static_cast<int>(bgr_img.cols * scale);
 
-  // preproces
-  auto input = cv::Mat(416, 416, CV_8UC3, cv::Scalar(0, 0, 0));
-  auto roi = cv::Rect(0, 0, w, h);
-  cv::resize(bgr_img, input(roi), {w, h});
-  ov::Tensor input_tensor(ov::element::u8, {1, 416, 416, 3}, input.data);
+  // preprocess: 复用每 worker 独占的 416x416 缓冲，仅尺寸变化时清零黑边，避免每帧分配和 memset。
+  const cv::Size target_size(w, h);
+  if (target_size != last_resized_size_) {
+    input_buffer_.setTo(cv::Scalar(0, 0, 0));
+    last_resized_size_ = target_size;
+  }
+  const cv::Rect roi(0, 0, w, h);
+  cv::resize(bgr_img, input_buffer_(roi), target_size);
+  ov::Tensor input_tensor(ov::element::u8, {1, 416, 416, 3}, input_buffer_.data);
 
   /// infer
   infer_request_.set_input_tensor(input_tensor);
@@ -127,45 +137,62 @@ std::list<Armor> YOLOV8::detect(const cv::Mat & raw_img, int frame_count)
 std::list<Armor> YOLOV8::parse(
   double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count)
 {
-  // for each row: xywh + classess
-  cv::transpose(output, output);
+  // 直接按 [14, num_anchors] 行指针扫描，跳过整块 cv::transpose 和 3549 次 Mat/minMaxLoc 构造。
+  if (output.rows < 4 + class_num_ + 8 || output.cols <= 0 || output.type() != CV_32F) {
+    return {};
+  }
+  const int num_anchors = output.cols;
+  const float inv_scale = static_cast<float>(1.0 / scale);
+  const float * row_x = output.ptr<float>(0);
+  const float * row_y = output.ptr<float>(1);
+  const float * row_w = output.ptr<float>(2);
+  const float * row_h = output.ptr<float>(3);
 
   std::vector<int> ids;
   std::vector<float> confidences;
   std::vector<cv::Rect> boxes;
   std::vector<std::vector<cv::Point2f>> armors_key_points;
-  for (int r = 0; r < output.rows; r++) {
-    auto xywh = output.row(r).colRange(0, 4);
-    auto scores = output.row(r).colRange(4, 4 + class_num_);
-    auto one_key_points = output.row(r).colRange(4 + class_num_, 14);
+  ids.reserve(16);
+  confidences.reserve(16);
+  boxes.reserve(16);
+  armors_key_points.reserve(16);
 
-    std::vector<cv::Point2f> armor_key_points;
+  const float * score_rows[2] = {output.ptr<float>(4), output.ptr<float>(5)};
+  const float * kp_rows[8] = {
+    output.ptr<float>(4 + class_num_ + 0), output.ptr<float>(4 + class_num_ + 1),
+    output.ptr<float>(4 + class_num_ + 2), output.ptr<float>(4 + class_num_ + 3),
+    output.ptr<float>(4 + class_num_ + 4), output.ptr<float>(4 + class_num_ + 5),
+    output.ptr<float>(4 + class_num_ + 6), output.ptr<float>(4 + class_num_ + 7)};
 
-    double score;
-    cv::Point max_point;
-    cv::minMaxLoc(scores, nullptr, &score, nullptr, &max_point);
-
-    if (score < score_threshold_) continue;
-
-    auto x = xywh.at<float>(0);
-    auto y = xywh.at<float>(1);
-    auto w = xywh.at<float>(2);
-    auto h = xywh.at<float>(3);
-    auto left = static_cast<int>((x - 0.5 * w) / scale);
-    auto top = static_cast<int>((y - 0.5 * h) / scale);
-    auto width = static_cast<int>(w / scale);
-    auto height = static_cast<int>(h / scale);
-
-    for (int i = 0; i < 4; i++) {
-      float x = one_key_points.at<float>(0, i * 2 + 0) / scale;
-      float y = one_key_points.at<float>(0, i * 2 + 1) / scale;
-      cv::Point2f kp = {x, y};
-      armor_key_points.push_back(kp);
+  for (int c = 0; c < num_anchors; ++c) {
+    float best_score = score_rows[0][c];
+    int best_id = 0;
+    for (int k = 1; k < class_num_; ++k) {
+      const float s = (k < 2 ? score_rows[k] : output.ptr<float>(4 + k))[c];
+      if (s > best_score) {
+        best_score = s;
+        best_id = k;
+      }
     }
-    ids.emplace_back(max_point.x);
-    confidences.emplace_back(score);
+    if (best_score < score_threshold_) continue;
+
+    const float x = row_x[c];
+    const float y = row_y[c];
+    const float w = row_w[c];
+    const float h = row_h[c];
+    const int left = static_cast<int>((x - 0.5F * w) * inv_scale);
+    const int top = static_cast<int>((y - 0.5F * h) * inv_scale);
+    const int width = static_cast<int>(w * inv_scale);
+    const int height = static_cast<int>(h * inv_scale);
+
+    std::vector<cv::Point2f> armor_key_points(4);
+    for (int i = 0; i < 4; ++i) {
+      armor_key_points[i] = {kp_rows[i * 2][c] * inv_scale, kp_rows[i * 2 + 1][c] * inv_scale};
+    }
+    ids.emplace_back(best_id);
+    confidences.emplace_back(best_score);
     boxes.emplace_back(left, top, width, height);
-    armors_key_points.emplace_back(armor_key_points);
+    armors_key_points.emplace_back(std::move(armor_key_points));
   }
 
   std::vector<int> indices;

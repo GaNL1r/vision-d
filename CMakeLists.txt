@@ -93,6 +93,11 @@ target_link_libraries(planner_reference_jsonl_replay ${OpenCV_LIBS} fmt::fmt yam
 
 if(SRM_VISION_BUILD_HARDWARE)
 
+add_executable(detector_lightbar_test tests/detector_lightbar_test.cpp)
+target_link_libraries(detector_lightbar_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_aim_core tools)
+add_test(NAME detector_lightbar_test COMMAND detector_lightbar_test)
+set_tests_properties(detector_lightbar_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
 ####################src###################
 add_executable(standard src/standard.cpp)
 add_executable(mt_standard src/mt_standard.cpp)

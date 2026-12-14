@@ -50,6 +50,8 @@ private:
   ov::Core core_;
   std::shared_ptr<ov::CompiledModel> compiled_model_;
   ov::InferRequest infer_request_;
+  cv::Mat input_buffer_;
+  cv::Size last_resized_size_{0, 0};
 
   cv::Rect roi_;
   cv::Point2f offset_;
