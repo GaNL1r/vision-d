@@ -424,6 +424,89 @@ void test_angular_accel_feedforward()
             std::abs(filter.last_angular_shift_deg()) < 1e-12,
             "new target generation must reset angular accel estimator");
 }
+
+void test_uvl_full_armor_snaps_to_lightbars(const std::string & config_path)
+{
+    auto_aim::Solver solver(config_path);
+    auto_aim::Tracker tracker(config_path, solver);
+    tracker.set_enemy_color(auto_aim::Color::blue);
+    tracker.set_uvl_jsonl_diagnostics_enabled(true);
+    const Eigen::Quaterniond q(
+        0.4976096812197345, 0.012762641984074065,
+        0.009238304336140073, -0.8672579626956294);
+    solver.set_R_gimbal2world(q);
+
+    const std::vector<cv::Point2f> true_points{
+        {641.6827F, 591.0577F}, {691.0096F, 589.3269F},
+        {691.8750F, 609.6635F}, {642.5481F, 611.3942F}};
+    const auto base_time = std::chrono::steady_clock::now();
+
+    // 先用 10 帧无灯条建立稳定 tracking 状态。
+    for (int i = 0; i < 10; ++i) {
+        std::list<auto_aim::Armor> armors;
+        armors.emplace_back(0, 0.999F, cv::Rect(641, 575, 54, 43), true_points);
+        std::list<auto_aim::Lightbar> empty_lbs;
+        tracker.track(armors, empty_lbs, base_time + std::chrono::milliseconds(10 * i));
+    }
+    require(tracker.state() == "tracking",
+            "snap test fixture must enter tracking state");
+
+    auto make_lb = [](std::size_t id, cv::Point2f top, cv::Point2f bottom) {
+        auto_aim::Lightbar lb;
+        lb.id = id;
+        lb.color = auto_aim::Color::blue;
+        lb.top = top;
+        lb.bottom = bottom;
+        lb.center = 0.5F * (top + bottom);
+        lb.top2bottom = bottom - top;
+        lb.length = cv::norm(lb.top2bottom);
+        lb.width = 4.0;
+        lb.ratio = lb.length / lb.width;
+        return lb;
+    };
+
+    // 1. 模拟 YOLO 角点整体偏左偏上（左灯条偏 (-1.8, -1.4) px，右灯条偏 (-0.6, -0.3) px），
+    //    同帧传入精确亚像素灯条（右灯条故意反向 top/bottom 验证端点保序）。
+    const std::vector<cv::Point2f> shifted_yolo{
+        true_points[0] + cv::Point2f(-1.8F, -1.4F),
+        true_points[1] + cv::Point2f(-0.6F, -0.3F),
+        true_points[2] + cv::Point2f(-0.6F, -0.3F),
+        true_points[3] + cv::Point2f(-1.8F, -1.4F)};
+    std::list<auto_aim::Armor> snap_armors;
+    snap_armors.emplace_back(0, 0.999F, cv::Rect(639, 574, 54, 43), shifted_yolo);
+    std::list<auto_aim::Lightbar> snap_lbs;
+    snap_lbs.push_back(make_lb(0, true_points[0], true_points[3]));
+    snap_lbs.push_back(make_lb(1, true_points[2], true_points[1]));  // 故意反序
+    snap_lbs.push_back(make_lb(2, cv::Point2f(400.0F, 590.0F), cv::Point2f(401.0F, 610.0F)));
+
+    tracker.track(snap_armors, snap_lbs, base_time + std::chrono::milliseconds(110));
+    const auto & trace = tracker.uvl_frame_trace();
+    require(trace.full_armor_factor_count == 2 &&
+            trace.independent_factor_count == 0 &&
+            trace.duplicate_lightbar_count == 2 &&
+            trace.observed_bars.size() == 2,
+            "snapped lightbars must replace full_armor bars and be counted as duplicates");
+    const auto & left_bar = trace.observed_bars[0];
+    const auto & right_bar = trace.observed_bars[1];
+    require(cv::norm(left_bar.top - true_points[0]) < 1e-4 &&
+            cv::norm(left_bar.bottom - true_points[3]) < 1e-4 &&
+            cv::norm(right_bar.top - true_points[1]) < 1e-4 &&
+            cv::norm(right_bar.bottom - true_points[2]) < 1e-4,
+            "snapped full_armor endpoints must match sub-pixel lightbar with preserved top/bottom order");
+
+    // 2. 超出门限（+15 px）的灯条不得误吸附，应保持原整板角点。
+    std::list<auto_aim::Armor> far_armors;
+    far_armors.emplace_back(0, 0.999F, cv::Rect(639, 574, 54, 43), shifted_yolo);
+    std::list<auto_aim::Lightbar> far_lbs;
+    far_lbs.push_back(make_lb(
+        0, true_points[0] + cv::Point2f(15.0F, 0.0F), true_points[3] + cv::Point2f(15.0F, 0.0F)));
+    tracker.track(far_armors, far_lbs, base_time + std::chrono::milliseconds(120));
+    const auto & far_trace = tracker.uvl_frame_trace();
+    require(far_trace.observed_bars.size() >= 2 &&
+            cv::norm(far_trace.observed_bars[0].top - shifted_yolo[0]) < 1e-4 &&
+            cv::norm(far_trace.observed_bars[0].bottom - shifted_yolo[3]) < 1e-4,
+            "out-of-gate lightbar must not snap full_armor endpoints");
+}
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -438,5 +521,6 @@ int main(int argc, char ** argv)
     test_async_debug_display_nonblocking_and_keys();
     test_lateral_accel_feedforward();
     test_angular_accel_feedforward();
+    test_uvl_full_armor_snaps_to_lightbars(argv[1]);
     return 0;
 }

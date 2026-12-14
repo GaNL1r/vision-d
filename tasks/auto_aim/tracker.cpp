@@ -114,6 +114,14 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
     yaml["single_lightbar_duplicate_min_length_ratio"].IsDefined()
       ? yaml["single_lightbar_duplicate_min_length_ratio"].as<double>()
       : lightbar_duplicate_min_length_ratio_;
+  uvl_snap_full_armor_to_lightbars_ =
+    yaml["uvl_snap_full_armor_to_lightbars"].IsDefined()
+      ? yaml["uvl_snap_full_armor_to_lightbars"].as<bool>()
+      : uvl_snap_full_armor_to_lightbars_;
+  uvl_snap_full_armor_endpoint_gate_px_ =
+    yaml["uvl_snap_full_armor_endpoint_gate_px"].IsDefined()
+      ? yaml["uvl_snap_full_armor_endpoint_gate_px"].as<double>()
+      : uvl_snap_full_armor_endpoint_gate_px_;
   enemy_color_ = (yaml["enemy_color"].as<std::string>() == "red") ? Color::red : Color::blue;
   min_detect_count_ = yaml["min_detect_count"].as<int>();//连续检测到目标的最小次数
   max_temp_lost_count_ = yaml["max_temp_lost_count"].as<int>();//连续丢失目标的最大次数
@@ -348,7 +356,9 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
       lightbar_duplicate_endpoint_gate_px_ <= 0.0 ||
       !std::isfinite(lightbar_duplicate_min_length_ratio_) ||
       lightbar_duplicate_min_length_ratio_ <= 0.0 ||
-      lightbar_duplicate_min_length_ratio_ > 1.0) {
+      lightbar_duplicate_min_length_ratio_ > 1.0 ||
+      !std::isfinite(uvl_snap_full_armor_endpoint_gate_px_) ||
+      uvl_snap_full_armor_endpoint_gate_px_ <= 0.0) {
     throw std::runtime_error("Invalid single lightbar duplicate gate configuration");
   }
   if (!std::isfinite(association_image_corner_rms_max_px_) ||
@@ -1696,15 +1706,8 @@ bool Tracker::update_target(
       frame_uvl_bars.push_back({points[1], points[2], id, false});
     }
 
-    if (single_lightbar_update_enabled_ && lightbars != nullptr && !lightbars->empty()) {
-      struct LightbarMatchEdge
-      {
-        double cost;
-        std::size_t light_index;
-        int armor_id;
-        bool is_left;
-      };
-
+    const bool has_lightbars = lightbars != nullptr && !lightbars->empty();
+    if (has_lightbars && (single_lightbar_update_enabled_ || uvl_snap_full_armor_to_lightbars_)) {
       std::vector<const Lightbar *> raw_lightbars;
       raw_lightbars.reserve(lightbars->size());
       for (const auto & lightbar : *lightbars) {
@@ -1714,18 +1717,104 @@ bool Tracker::update_target(
         uvl_frame_trace_.eligible_lightbar_count = static_cast<int>(raw_lightbars.size());
       }
 
-      // 两类检测器可能命中同一灯条像素；跨模型板 ID 时也必须去重，避免重复计算信息。
       const std::size_t eligible_count_before_dedup = raw_lightbars.size();
-      const auto overlaps_full_armor_factor =
-        [this, &frame_uvl_bars](const Lightbar & candidate) {
-          const auto finite_point = [](const cv::Point2f & point) {
-              return std::isfinite(point.x) && std::isfinite(point.y);
-            };
+      const auto finite_point = [](const cv::Point2f & point) {
+        return std::isfinite(point.x) && std::isfinite(point.y);
+      };
+
+      // 先保留吸附前的整板角点副本，便于去重阶段同时防止原框与吸附框重复计入独立灯条。
+      const auto original_full_bars = frame_uvl_bars;
+      std::vector<bool> lightbar_consumed(raw_lightbars.size(), false);
+      if (uvl_snap_full_armor_to_lightbars_ && !frame_uvl_bars.empty() && !raw_lightbars.empty()) {
+        struct SnapEdge
+        {
+          double error_px;
+          std::size_t full_index;
+          std::size_t light_index;
+          bool reversed;
+        };
+        std::vector<SnapEdge> snap_edges;
+        snap_edges.reserve(frame_uvl_bars.size() * 2);
+        constexpr double kMaxSnapAngleRad = 0.25;
+        const double min_cos_angle = std::cos(kMaxSnapAngleRad);
+
+        for (std::size_t fi = 0; fi < frame_uvl_bars.size(); ++fi) {
+          const auto & full_bar = frame_uvl_bars[fi];
+          if (full_bar.independent ||
+              !finite_point(full_bar.top) || !finite_point(full_bar.bottom)) {
+            continue;
+          }
+          const cv::Point2f full_vec = full_bar.bottom - full_bar.top;
+          const double full_length = std::hypot(full_vec.x, full_vec.y);
+          if (!std::isfinite(full_length) || full_length <= 1e-3) continue;
+          const double fux = full_vec.x / full_length;
+          const double fuy = full_vec.y / full_length;
+
+          for (std::size_t li = 0; li < raw_lightbars.size(); ++li) {
+            const auto & candidate = *raw_lightbars[li];
+            if (!finite_point(candidate.top) || !finite_point(candidate.bottom)) continue;
+            const cv::Point2f cand_vec = candidate.bottom - candidate.top;
+            const double cand_length = std::hypot(cand_vec.x, cand_vec.y);
+            if (!std::isfinite(cand_length) || cand_length <= 1e-3) continue;
+
+            const double length_ratio =
+              std::min(cand_length, full_length) / std::max(cand_length, full_length);
+            if (length_ratio < lightbar_duplicate_min_length_ratio_) continue;
+
+            const double cux = cand_vec.x / cand_length;
+            const double cuy = cand_vec.y / cand_length;
+            if (std::abs(fux * cux + fuy * cuy) < min_cos_angle) continue;
+
+            const double direct_error =
+              (cv::norm(candidate.top - full_bar.top) +
+               cv::norm(candidate.bottom - full_bar.bottom)) / 2.0;
+            const double reversed_error =
+              (cv::norm(candidate.top - full_bar.bottom) +
+               cv::norm(candidate.bottom - full_bar.top)) / 2.0;
+            const bool reversed = reversed_error < direct_error;
+            const double error_px = reversed ? reversed_error : direct_error;
+            if (error_px <= uvl_snap_full_armor_endpoint_gate_px_) {
+              snap_edges.push_back({error_px, fi, li, reversed});
+            }
+          }
+        }
+
+        std::sort(snap_edges.begin(), snap_edges.end(),
+          [](const SnapEdge & a, const SnapEdge & b) {
+            if (a.error_px != b.error_px) return a.error_px < b.error_px;
+            if (a.full_index != b.full_index) return a.full_index < b.full_index;
+            return a.light_index < b.light_index;
+          });
+
+        std::vector<bool> full_snapped(frame_uvl_bars.size(), false);
+        for (const auto & edge : snap_edges) {
+          if (full_snapped[edge.full_index] || lightbar_consumed[edge.light_index]) continue;
+          const auto & candidate = *raw_lightbars[edge.light_index];
+          auto & full_bar = frame_uvl_bars[edge.full_index];
+          full_bar.top = edge.reversed ? candidate.bottom : candidate.top;
+          full_bar.bottom = edge.reversed ? candidate.top : candidate.bottom;
+          full_snapped[edge.full_index] = true;
+          lightbar_consumed[edge.light_index] = true;
+        }
+      }
+
+      if (single_lightbar_update_enabled_) {
+      struct LightbarMatchEdge
+      {
+        double cost;
+        std::size_t light_index;
+        int armor_id;
+        bool is_left;
+      };
+
+      // 两类检测器可能命中同一灯条像素；跨模型板 ID 时也必须去重，避免重复计算信息。
+      const auto overlaps_bars =
+        [this, &finite_point](const Lightbar & candidate, const std::vector<UVLBarObservation> & bars) {
           if (!finite_point(candidate.top) || !finite_point(candidate.bottom)) return false;
           const double candidate_length = cv::norm(candidate.top - candidate.bottom);
           if (!std::isfinite(candidate_length) || candidate_length <= 1e-3) return false;
 
-          for (const auto & full_bar : frame_uvl_bars) {
+          for (const auto & full_bar : bars) {
             if (full_bar.independent ||
                 !finite_point(full_bar.top) || !finite_point(full_bar.bottom)) {
               continue;
@@ -1750,12 +1839,18 @@ bool Tracker::update_target(
           }
           return false;
         };
-      raw_lightbars.erase(
-        std::remove_if(raw_lightbars.begin(), raw_lightbars.end(),
-          [&overlaps_full_armor_factor](const Lightbar * lightbar) {
-            return overlaps_full_armor_factor(*lightbar);
-          }),
-        raw_lightbars.end());
+      std::vector<const Lightbar *> remaining_lightbars;
+      remaining_lightbars.reserve(raw_lightbars.size());
+      for (std::size_t li = 0; li < raw_lightbars.size(); ++li) {
+        if (lightbar_consumed[li]) continue;
+        const auto * lightbar = raw_lightbars[li];
+        if (overlaps_bars(*lightbar, frame_uvl_bars) ||
+            overlaps_bars(*lightbar, original_full_bars)) {
+          continue;
+        }
+        remaining_lightbars.push_back(lightbar);
+      }
+      raw_lightbars.swap(remaining_lightbars);
       if (uvl_jsonl_diagnostics_enabled_) {
         uvl_frame_trace_.duplicate_lightbar_count =
           static_cast<int>(eligible_count_before_dedup - raw_lightbars.size());
@@ -1838,6 +1933,7 @@ bool Tracker::update_target(
         frame_uvl_bars.push_back({lightbar.top, lightbar.bottom, edge.armor_id, edge.is_left, true});
         light_used[edge.light_index] = true;
         slot_used[slot] = true;
+      }
       }
     }
 

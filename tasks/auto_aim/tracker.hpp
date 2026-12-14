@@ -323,6 +323,9 @@ private:
   // 像素端点与整板因子重合时剔除，防止同一图像证据被当成独立观测。
   double lightbar_duplicate_endpoint_gate_px_ = 5.0;
   double lightbar_duplicate_min_length_ratio_ = 0.70;
+  // 用同帧亚像素 FWHM 灯条端点替换重合的整板角点，统一整板与独立灯条像素基准。
+  bool uvl_snap_full_armor_to_lightbars_ = true;
+  double uvl_snap_full_armor_endpoint_gate_px_ = 7.0;
   // 最大可信预测间隔，单位为 s；短时抖动由 EKF 使用真实 dt 吸收。
   double max_prediction_gap_;
   std::string state_, pre_state_;
