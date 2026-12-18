@@ -460,6 +460,331 @@ void test_uvl_six_mps2_turnaround_convergence()
   run_case("real 150Hz", "configs/sentry_srm.yaml", 0.0067, {80.0, 80.0, 0.1}, 4e-3, 0.16);
 }
 
+void test_uvl_pitch_jitter_ab_suite()
+{
+  struct Metrics
+  {
+    double max_vel_err_mps = 0.0;
+    double max_w_err_rad_s = 0.0;
+    double max_dist_err_m = 0.0;
+    double max_z_err_m = 0.0;
+    double max_tilt_rad = 0.0;
+    double peak_planar_q = 1.0;
+    double peak_yaw_q = 1.0;
+  };
+
+  struct Variant
+  {
+    const char * name;
+    double vertical_r_scale;
+    double huber_sigma;
+    bool ignore_v_maneuver;
+  };
+
+  const Variant kBefore{"BEFORE(main)", 1.0, 0.0, false};
+  const Variant kAfterDefault{"AFTER(default,r=1)", 1.0, 1.5, true};
+  const Variant kAfterDualPitch{"AFTER(dual-pitch,r=4)", 4.0, 1.5, true};
+
+  auto_aim::Solver solver("configs/sentry_srm.yaml");
+  constexpr double kDtS = 0.0067;  // 150 Hz
+  constexpr double kRadius = 0.22;
+  const auto dt_us = std::chrono::microseconds(6700);
+
+  const auto run_scenario = [&](
+      const char * scenario_name,
+      const Variant & variant,
+      int total_steps,
+      int eval_start_step,
+      auto && step_truth,
+      auto && perturb_corners) -> Metrics {
+    auto now = std::chrono::steady_clock::now();
+    Eigen::Vector3d center0;
+    Eigen::Vector3d vel0;
+    double yaw0 = 0.0;
+    double wz0 = 0.0;
+    step_truth(0, 0.0, center0, vel0, yaw0, wz0);
+
+    const auto armor_pose = [](const Eigen::Vector3d & center, double yaw, int id) {
+      const double a_yaw = yaw + id * (CV_PI / 2.0);
+      const Eigen::Vector3d xyz =
+        center - Eigen::Vector3d(kRadius * std::cos(a_yaw), kRadius * std::sin(a_yaw), 0.0);
+      const Eigen::Matrix3d rot =
+        Eigen::AngleAxisd(a_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+        Eigen::AngleAxisd(15.0 * CV_PI / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+      return std::pair<Eigen::Vector3d, Eigen::Matrix3d>{xyz, rot};
+    };
+
+    const auto init_pose = armor_pose(center0, yaw0, 0);
+    const std::vector<cv::Point2f> placeholder{
+      {0.0F, 0.0F}, {100.0F, 0.0F}, {100.0F, 50.0F}, {0.0F, 50.0F}};
+    auto_aim::Armor seed(0, 0.9F, cv::Rect(0, 0, 100, 50), placeholder);
+    seed.name = auto_aim::ArmorName::four;
+    seed.type = auto_aim::ArmorType::small;
+    seed.priority = auto_aim::ArmorPriority::first;
+    seed.xyz_in_world = init_pose.first;
+    seed.ypr_in_world = tools::eulers(init_pose.second, 2, 1, 0);
+    seed.ypd_in_world = tools::xyz2ypd(seed.xyz_in_world);
+    seed.yaw_raw = seed.ypr_in_world[0];
+
+    Eigen::VectorXd p0(13);
+    p0 << 0.05, 4.0, 0.05, 4.0, 0.05, 0.5, 0.05, 4.0, 4e-4, 1e-6, 0.01, 0.04, 0.04;
+    auto_aim::Target target(seed, now, kRadius, 4, p0);
+    target.set_radius_delta_constraint(0.0, 1e-6);
+    target.set_awakening_process_noise({40.0, 40.0, 0.1}, 30.0, 1e-7, 1e-7, 4e-3);
+    target.set_uvl_noise_model(0.1, 0.2, 0.3);
+    target.set_uvl_vertical_robustness(
+      variant.vertical_r_scale, variant.huber_sigma, variant.ignore_v_maneuver);
+
+    Metrics m;
+    for (int step = 0; step < total_steps; ++step) {
+      const double t_s = step * kDtS;
+      Eigen::Vector3d true_c;
+      Eigen::Vector3d true_v;
+      double true_yaw = 0.0;
+      double true_wz = 0.0;
+      step_truth(step, t_s, true_c, true_v, true_yaw, true_wz);
+
+      const double cam_yaw = std::atan2(true_c.y(), true_c.x());
+      const double cam_pitch = -std::atan2(true_c.z(), std::hypot(true_c.x(), true_c.y()));
+      const Eigen::Quaterniond gimbal_q(
+        Eigen::AngleAxisd(cam_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+        Eigen::AngleAxisd(cam_pitch, Eigen::Vector3d::UnitY()).toRotationMatrix());
+      solver.set_gimbal_to_world(gimbal_q);
+
+      if (step > 0) {
+        now += dt_us;
+        target.predict(now);
+      }
+
+      std::vector<auto_aim::Armor> obs_storage;
+      std::vector<std::pair<const auto_aim::Armor *, int>> obs_ptrs;
+      const Eigen::Vector2d to_cam = Eigen::Vector2d(-true_c.x(), -true_c.y()).normalized();
+      for (int id = 0; id < 4; ++id) {
+        const double a_yaw = true_yaw + id * (CV_PI / 2.0);
+        const Eigen::Vector2d normal(-std::cos(a_yaw), -std::sin(a_yaw));
+        if (normal.dot(to_cam) < 0.52) continue;
+        const auto pose = armor_pose(true_c, true_yaw, id);
+        auto corners = solver.reproject_armor_pose(pose.first, pose.second, seed.type);
+        if (corners.size() != 4) continue;
+        perturb_corners(step, t_s, corners);
+        obs_storage.emplace_back(0, 0.9F, cv::Rect(), corners);
+        obs_storage.back().points = corners;
+        obs_ptrs.emplace_back(nullptr, id);
+      }
+      for (std::size_t idx = 0; idx < obs_storage.size(); ++idx) {
+        obs_ptrs[idx].first = &obs_storage[idx];
+      }
+      if (!obs_ptrs.empty()) {
+        require(target.update_uvl(obs_ptrs, solver, 5),
+          "pitch jitter A/B suite UVL update must succeed");
+      }
+
+      if (step >= eval_start_step) {
+        const auto x = target.ekf_x();
+        const double vel_err = std::hypot(x[1] - true_v.x(), x[3] - true_v.y());
+        const double w_err = std::abs(x[7] - true_wz);
+        const double dist_err = std::abs(std::hypot(x[0], x[2]) - std::hypot(true_c.x(), true_c.y()));
+        const double z_err = std::abs(x[4] - true_c.z());
+        const double tilt = std::hypot(x[11], x[12]);
+        m.max_vel_err_mps = std::max(m.max_vel_err_mps, vel_err);
+        m.max_w_err_rad_s = std::max(m.max_w_err_rad_s, w_err);
+        m.max_dist_err_m = std::max(m.max_dist_err_m, dist_err);
+        m.max_z_err_m = std::max(m.max_z_err_m, z_err);
+        m.max_tilt_rad = std::max(m.max_tilt_rad, tilt);
+        m.peak_planar_q = std::max(m.peak_planar_q, target.planar_q_scale());
+        m.peak_yaw_q = std::max(m.peak_yaw_q, target.yaw_q_scale());
+      }
+    }
+    std::cout << "  [AB " << scenario_name << " | " << variant.name << "]"
+              << " max_v_err=" << m.max_vel_err_mps << "m/s"
+              << " max_w_err=" << m.max_w_err_rad_s << "rad/s"
+              << " max_d_err=" << m.max_dist_err_m << "m"
+              << " max_z_err=" << m.max_z_err_m << "m"
+              << " max_tilt=" << m.max_tilt_rad << "rad"
+              << " peak_planarQ=" << m.peak_planar_q
+              << " peak_yawQ=" << m.peak_yaw_q << "\n";
+    return m;
+  };
+
+  // --- 组 1a：大 Pitch 机械低中频晃动（5 Hz，±0.8° ≈ ±25 px 竖直残差 + 10% 曝光拖影）---
+  const auto spin_truth = [](int, double t_s, Eigen::Vector3d & c, Eigen::Vector3d & v,
+                             double & yaw, double & wz) {
+    c = Eigen::Vector3d(3.2, 0.0, 0.0);
+    v = Eigen::Vector3d::Zero();
+    wz = 4.0;
+    yaw = tools::limit_rad(wz * t_s);
+  };
+  const auto pitch_bounce_perturb = [](int step, double t_s, std::vector<cv::Point2f> & pts) {
+    if (step < 60) return;  // 先让滤波器稳定收敛 0.4 s，再施加大 Pitch 机械晃动
+    const double phase = 2.0 * CV_PI * 5.0 * t_s;
+    const float dv = static_cast<float>(25.0 * std::sin(phase));
+    const float blur_stretch = static_cast<float>(0.10 * std::abs(std::cos(phase)));
+    const float cy_l = 0.5F * (pts[0].y + pts[3].y);
+    const float cy_r = 0.5F * (pts[1].y + pts[2].y);
+    pts[0].y = cy_l + (pts[0].y - cy_l) * (1.0F + blur_stretch) + dv;
+    pts[3].y = cy_l + (pts[3].y - cy_l) * (1.0F + blur_stretch) + dv;
+    pts[1].y = cy_r + (pts[1].y - cy_r) * (1.0F + blur_stretch) + dv;
+    pts[2].y = cy_r + (pts[2].y - cy_r) * (1.0F + blur_stretch) + dv;
+  };
+  const auto g1a_before = run_scenario("G1a_pitch_5Hz_25px", kBefore, 260, 65, spin_truth, pitch_bounce_perturb);
+  const auto g1a_after1 = run_scenario("G1a_pitch_5Hz_25px", kAfterDefault, 260, 65, spin_truth, pitch_bounce_perturb);
+  const auto g1a_after4 = run_scenario("G1a_pitch_5Hz_25px", kAfterDualPitch, 260, 65, spin_truth, pitch_bounce_perturb);
+  require(g1a_before.peak_planar_q > 1.5 && g1a_before.peak_yaw_q > 1.5,
+    "G1a baseline must falsely trigger maneuver Q explosion under 5Hz ±25px pitch bounce");
+  require(g1a_after1.peak_planar_q < 1.05 && g1a_after1.peak_yaw_q < 1.05,
+    "G1a AFTER(r=1) must completely block maneuver Q explosion under pitch bounce");
+  require(g1a_after4.peak_planar_q < 1.05 && g1a_after4.peak_yaw_q < 1.05,
+    "G1a AFTER(r=4) must completely block maneuver Q explosion under pitch bounce");
+  require(g1a_after1.max_vel_err_mps < g1a_before.max_vel_err_mps * 0.5 &&
+          g1a_after4.max_vel_err_mps < g1a_before.max_vel_err_mps * 0.5,
+    "G1a AFTER must slash spurious planar velocity error by >50%");
+  require(g1a_after4.max_vel_err_mps < g1a_after1.max_vel_err_mps &&
+          g1a_after4.max_w_err_rad_s < g1a_after1.max_w_err_rad_s &&
+          g1a_after4.max_dist_err_m < g1a_after1.max_dist_err_m &&
+          g1a_after4.max_tilt_rad < g1a_after1.max_tilt_rad &&
+          g1a_after4.max_z_err_m < 0.055,
+    "G1a AFTER(r=4) must further cut v/w/d/tilt jitter vs r=1 while keeping z tight");
+
+  // --- 组 1b：高频 Pitch 抖动（15 Hz，±18 px 竖直残差 + 12% 曝光拖影）---
+  const auto pitch_hf_perturb = [](int step, double t_s, std::vector<cv::Point2f> & pts) {
+    if (step < 60) return;
+    const double phase = 2.0 * CV_PI * 15.0 * t_s;
+    const float dv = static_cast<float>(18.0 * std::sin(phase));
+    const float blur_stretch = static_cast<float>(0.12 * std::abs(std::cos(phase)));
+    const float cy_l = 0.5F * (pts[0].y + pts[3].y);
+    const float cy_r = 0.5F * (pts[1].y + pts[2].y);
+    pts[0].y = cy_l + (pts[0].y - cy_l) * (1.0F + blur_stretch) + dv;
+    pts[3].y = cy_l + (pts[3].y - cy_l) * (1.0F + blur_stretch) + dv;
+    pts[1].y = cy_r + (pts[1].y - cy_r) * (1.0F + blur_stretch) + dv;
+    pts[2].y = cy_r + (pts[2].y - cy_r) * (1.0F + blur_stretch) + dv;
+  };
+  const auto g1b_before = run_scenario("G1b_pitch_15Hz_18px", kBefore, 240, 65, spin_truth, pitch_hf_perturb);
+  const auto g1b_after1 = run_scenario("G1b_pitch_15Hz_18px", kAfterDefault, 240, 65, spin_truth, pitch_hf_perturb);
+  const auto g1b_after4 = run_scenario("G1b_pitch_15Hz_18px", kAfterDualPitch, 240, 65, spin_truth, pitch_hf_perturb);
+  require(g1b_after1.peak_planar_q < 1.05 && g1b_after4.peak_planar_q < 1.05 &&
+          g1b_after1.peak_yaw_q < 1.05 && g1b_after4.peak_yaw_q < 1.05,
+    "G1b AFTER must not trigger maneuver Q explosion under 15Hz pitch jitter");
+  require(g1b_after4.max_vel_err_mps < g1b_after1.max_vel_err_mps &&
+          g1b_after1.max_vel_err_mps < g1b_before.max_vel_err_mps &&
+          g1b_after4.max_w_err_rad_s < g1b_after1.max_w_err_rad_s &&
+          g1b_after1.max_w_err_rad_s < g1b_before.max_w_err_rad_s &&
+          g1b_after4.max_dist_err_m < g1b_after1.max_dist_err_m &&
+          g1b_after1.max_dist_err_m < g1b_before.max_dist_err_m &&
+          g1b_after4.max_z_err_m < 0.035,
+    "G1b AFTER must monotonically cut v/w/d errors from BEFORE -> r=1 -> r=4");
+
+  // --- 组 1c：建轨首 4 帧（update_count_ < 5）遭遇 +24 px 竖直冲击 ---
+  {
+    auto now = std::chrono::steady_clock::now();
+    solver.set_gimbal_to_world(Eigen::Quaterniond::Identity());
+    const Eigen::Vector3d armor_xyz(3.2 - kRadius, 0.0, 0.0);
+    const Eigen::Matrix3d armor_rot =
+      Eigen::AngleAxisd(15.0 * CV_PI / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const auto true_corners = solver.reproject_armor_pose(armor_xyz, armor_rot, auto_aim::ArmorType::small);
+    auto_aim::Armor seed(0, 0.9F, cv::Rect(), true_corners);
+    seed.name = auto_aim::ArmorName::four;
+    seed.type = auto_aim::ArmorType::small;
+    seed.xyz_in_world = armor_xyz;
+    seed.ypr_in_world = tools::eulers(armor_rot, 2, 1, 0);
+    seed.ypd_in_world = tools::xyz2ypd(armor_xyz);
+    seed.yaw_raw = 0.0;
+    Eigen::VectorXd early_cov = Eigen::VectorXd::Constant(13, 0.02);
+    early_cov[1] = 64.0;
+    early_cov[3] = 64.0;
+    early_cov[11] = 0.04;
+    early_cov[12] = 0.04;
+    auto_aim::Target fresh_target(seed, now, kRadius, 4, early_cov);
+    fresh_target.set_awakening_process_noise({15.0, 15.0, 0.1}, 30.0, 1e-7, 1e-7, 5e-4);
+    fresh_target.set_uvl_noise_model(0.1, 0.2, 0.3);
+    const auto x0 = fresh_target.ekf_x();
+    for (int i = 0; i < 4; ++i) {
+      now += std::chrono::milliseconds(11);
+      fresh_target.predict(now);
+      auto shocked = true_corners;
+      for (auto & pt : shocked) pt.y += 24.0F;
+      auto_aim::Armor obs(0, 0.9F, cv::Rect(), shocked);
+      obs.points = shocked;
+      require(fresh_target.update_uvl({{&obs, 0}}, solver, 5),
+        "early-acquisition pitch shock UVL update must succeed");
+      const auto x = fresh_target.ekf_x();
+      require(std::abs(x[3] - x0[3]) < 0.15 && std::hypot(x[11] - x0[11], x[12] - x0[12]) < 0.18,
+        "early-acquisition pitch shock must not leak large lateral velocity or tilt");
+    }
+  }
+
+  // --- 组 2：防退化——正常变速小陀螺（无 Pitch 干扰）---
+  const auto no_perturb = [](int, double, std::vector<cv::Point2f> &) {};
+  const auto var_spin_truth = [](int, double t_s, Eigen::Vector3d & c, Eigen::Vector3d & v,
+                                 double & yaw, double & wz) {
+    c = Eigen::Vector3d(3.4, 0.2, -0.05);
+    v = Eigen::Vector3d::Zero();
+    wz = 4.5 + 1.5 * std::sin(1.8 * t_s);
+    yaw = tools::limit_rad(4.5 * t_s - (1.5 / 1.8) * (std::cos(1.8 * t_s) - 1.0));
+  };
+  const auto g2_before = run_scenario("G2_var_spin", kBefore, 260, 70, var_spin_truth, no_perturb);
+  const auto g2_after1 = run_scenario("G2_var_spin", kAfterDefault, 260, 70, var_spin_truth, no_perturb);
+  const auto g2_after4 = run_scenario("G2_var_spin", kAfterDualPitch, 260, 70, var_spin_truth, no_perturb);
+  require(g2_after1.max_w_err_rad_s <= g2_before.max_w_err_rad_s + 0.05 &&
+          g2_after1.max_dist_err_m <= g2_before.max_dist_err_m + 0.02,
+    "G2 normal variable spin must have zero regression");
+  require(g2_after4.max_w_err_rad_s <= g2_before.max_w_err_rad_s + 0.15 &&
+          g2_after4.max_dist_err_m <= g2_before.max_dist_err_m + 0.03,
+    "G2 dual-pitch r=4 must keep clean variable-spin tracking accurate");
+
+  // --- 组 3：防退化——剧烈横向折返机动（vy: +2.5 -> -2.5 m/s, 14 m/s^2）---
+  const auto lateral_reversal_truth = [](int, double t_s, Eigen::Vector3d & c, Eigen::Vector3d & v,
+                                         double & yaw, double & wz) {
+    constexpr double t_brake = 0.45;
+    constexpr double a_rev = 14.0;
+    constexpr double t_done = t_brake + 5.0 / a_rev;
+    double y = 0.0;
+    double vy = 2.5;
+    if (t_s <= t_brake) {
+      y = -0.8 + 2.5 * t_s;
+      vy = 2.5;
+    } else if (t_s <= t_done) {
+      const double dt = t_s - t_brake;
+      y = -0.8 + 2.5 * t_brake + 2.5 * dt - 0.5 * a_rev * dt * dt;
+      vy = 2.5 - a_rev * dt;
+    } else {
+      const double dt_turn = t_done - t_brake;
+      const double y_turn = -0.8 + 2.5 * t_brake + 2.5 * dt_turn - 0.5 * a_rev * dt_turn * dt_turn;
+      y = y_turn - 2.5 * (t_s - t_done);
+      vy = -2.5;
+    }
+    c = Eigen::Vector3d(3.5, y, 0.0);
+    v = Eigen::Vector3d(0.0, vy, 0.0);
+    wz = 2.5;
+    yaw = tools::limit_rad(wz * t_s);
+  };
+  const auto g3_before = run_scenario("G3_lat_reversal", kBefore, 260, 65, lateral_reversal_truth, no_perturb);
+  const auto g3_after1 = run_scenario("G3_lat_reversal", kAfterDefault, 260, 65, lateral_reversal_truth, no_perturb);
+  const auto g3_after4 = run_scenario("G3_lat_reversal", kAfterDualPitch, 260, 65, lateral_reversal_truth, no_perturb);
+  require(g3_before.peak_planar_q > 1.5 &&
+          g3_after1.peak_planar_q > 1.5 && g3_after4.peak_planar_q > 1.5,
+    "G3 sharp lateral reversal must trigger adaptive planar_q_scale in BEFORE and AFTER");
+  require(g3_after1.max_vel_err_mps <= g3_before.max_vel_err_mps + 0.15 &&
+          g3_after4.max_vel_err_mps <= g3_before.max_vel_err_mps + 0.25,
+    "G3 lateral reversal tracking agility must not regress");
+
+  // --- 组 4：防退化——真实缓慢爬坡（vz = +0.35 m/s, 爬升 0.42 m）---
+  const auto gentle_slope_truth = [](int, double t_s, Eigen::Vector3d & c, Eigen::Vector3d & v,
+                                     double & yaw, double & wz) {
+    constexpr double t_ramp = 0.40;
+    const double z = t_s <= t_ramp ? 0.0 : 0.35 * (t_s - t_ramp);
+    const double vz = t_s <= t_ramp ? 0.0 : 0.35;
+    c = Eigen::Vector3d(3.3, 0.0, z);
+    v = Eigen::Vector3d(0.0, 0.0, vz);
+    wz = 2.0;
+    yaw = tools::limit_rad(wz * t_s);
+  };
+  const auto g4_before = run_scenario("G4_gentle_slope", kBefore, 240, 60, gentle_slope_truth, no_perturb);
+  const auto g4_after1 = run_scenario("G4_gentle_slope", kAfterDefault, 240, 60, gentle_slope_truth, no_perturb);
+  const auto g4_after4 = run_scenario("G4_gentle_slope", kAfterDualPitch, 240, 60, gentle_slope_truth, no_perturb);
+  require(g4_after1.max_z_err_m < 0.08 && g4_after4.max_z_err_m < 0.12,
+    "G4 gentle real slope must still track vertical z accurately");
+}
+
 void test_fast_rollout_and_direct_projection_equivalence()
 {
   const std::string config_path = "configs/sentry_srm.yaml";
@@ -580,6 +905,7 @@ int main()
   test_uvl_projection_and_noise();
   test_uvl_adaptive_planar_q_on_turnaround();
   test_uvl_six_mps2_turnaround_convergence();
+  test_uvl_pitch_jitter_ab_suite();
   test_fast_rollout_and_direct_projection_equivalence();
   std::cout << "auto_aim_model_test passed\n";
   return 0;

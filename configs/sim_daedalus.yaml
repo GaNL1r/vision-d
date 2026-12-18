@@ -80,7 +80,7 @@ esekf_iter_num: 5
 # 静止/匀速巡航维持低水平过程噪声（30.0）保证 plan_target_yaw 平滑；
 # 往返折返等持续高加速度机动由 Target 持续同向残差/NIS 检测自动放大倍率（最高 30x）接管。
 qxyz_common: [30.0, 30.0, 0.05]
-qyaw_common: 3.0
+qyaw_common: 30.0
 qxyz_output: [1e-6, 1e-6, 1e-6]
 qyaw_output: 0.01
 q_r: 0.0000001
@@ -89,6 +89,10 @@ q_wpr: 0.0005
 r_sigma_angle: 0.1
 r_sigma_px_by_length_ratio: 0.2
 r_sigma_length_by_length_ratio: 0.3
+# 抗双 Pitch 晃动防护参数（若要切回原版 main 无防护对照组：r_scale=1.0, threshold_sigma=0.0, ignore_vertical=false）
+uvl_vertical_r_scale: 4.0
+uvl_vertical_robust_threshold_sigma: 1.5
+uvl_maneuver_ignore_vertical: true
 single_lightbar_update_enabled: true
 uvl_independent_factor_nis_gate: 13.28
 single_lightbar_length_ratio_gate: 0.2
@@ -108,12 +112,20 @@ tracker_max_prediction_gap: 0.15
 #####-----aimer参数-----#####
 yaw_offset: 0.0 # degree（仿真无机械零偏）
 pitch_offset: 0.0 # degree
-comming_angle: 60 # degree
-leaving_angle: 20 # degree
+comming_angle: 78 # degree；78+15=93° > 90°，消除四板高速小陀螺 10° 选板断控死区
+leaving_angle: 15 # degree
 left_yaw_offset: 0.0
 right_yaw_offset: 0.0
-decision_speed: 10 # rad/s
-aim_lateral_velocity_tau_ms: 100 # ms；恢复实机平滑滤波，保持静止/匀速小陀螺 plan_target_yaw 光滑
+decision_speed: 2.5 # rad/s；与真机一致，小陀螺稳走迎面板模式（+1.5 rad/s 迟滞）
+aim_lateral_velocity_tau_ms: 25 # ms；对齐真机平滑时间常数
+aim_lateral_accel_ff_gain: 1.0
+aim_lateral_accel_tau_ms: 80.0
+aim_lateral_accel_deadband_mps2: 0.3
+aim_lateral_accel_max_shift_m: 0.04
+aim_angular_accel_ff_gain: 1.0
+aim_angular_accel_tau_ms: 80.0
+aim_angular_accel_deadband_rad_s2: 2.5
+aim_angular_accel_max_shift_deg: 12.0
 
 #####-----Planner参数-----#####
 # 对齐 bevy_robomaster_simulator/config.toml (aerodynamics.enabled=false, speed=25.0, g=9.81)
@@ -122,6 +134,8 @@ ballistic_gravity: 9.81
 aim_bullet_speed_mps: 25.0
 fire_thresh: 0.003
 planner_tx_follow_rate_deg_s: 35
+planner_tx_pitch_tau_ms: 40.0           # 下发 Pitch 一阶低通（0=关闭），切断小 Pitch 视觉追抖共振
+planner_tx_pitch_max_rate_deg_s: 45.0   # 下发 Pitch 限速（0=关闭）
 planner_switch_preview_tx_enabled: true
 planner_tx_yaw_velocity_ff_scale: 1.0
 planner_tx_pitch_velocity_ff_scale: 1.0

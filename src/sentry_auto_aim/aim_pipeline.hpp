@@ -67,6 +67,28 @@ struct AimingSpeedConfig
     double configured_speed_mps = 0.0;
 };
 
+// 下发 Pitch 一阶低通 + 限速平滑器；两项配置均为 0 时完全透传，不改变既有行为。
+struct TxPitchSmootherConfig
+{
+    double tau_ms = 0.0;
+    double max_rate_deg_s = 0.0;
+};
+
+class TxPitchSmoother
+{
+public:
+    explicit TxPitchSmoother(TxPitchSmootherConfig config = {});
+
+    double update(double raw_pitch_rad, std::chrono::steady_clock::time_point timestamp);
+    void reset() noexcept;
+
+private:
+    TxPitchSmootherConfig config_{};
+    bool initialized_ = false;
+    double filtered_pitch_rad_ = 0.0;
+    std::chrono::steady_clock::time_point last_timestamp_{};
+};
+
 // 同步回调在 Tracker 修改观测前执行，只供外层抓取诊断；Core 不保存回调。
 using RawFrameObserver = std::function<void(
     const std::list<auto_aim::Armor> &,
@@ -122,6 +144,7 @@ private:
     auto_aim::Aimer aimer_;
     auto_aim::AimLateralVelocityFilter velocity_filter_;
     auto_aim::Planner planner_;
+    TxPitchSmoother tx_pitch_smoother_;
     auto_aim::Shooter shooter_;
 };
 }  // namespace sentry

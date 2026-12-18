@@ -92,6 +92,15 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   uvl_sigma_length_by_length_ratio_ = yaml["r_sigma_length_by_length_ratio"].IsDefined()
     ? yaml["r_sigma_length_by_length_ratio"].as<double>()
     : uvl_sigma_length_by_length_ratio_;
+  uvl_vertical_r_scale_ = yaml["uvl_vertical_r_scale"].IsDefined()
+    ? yaml["uvl_vertical_r_scale"].as<double>()
+    : uvl_vertical_r_scale_;
+  uvl_vertical_robust_threshold_sigma_ = yaml["uvl_vertical_robust_threshold_sigma"].IsDefined()
+    ? yaml["uvl_vertical_robust_threshold_sigma"].as<double>()
+    : uvl_vertical_robust_threshold_sigma_;
+  uvl_maneuver_ignore_vertical_ = yaml["uvl_maneuver_ignore_vertical"].IsDefined()
+    ? yaml["uvl_maneuver_ignore_vertical"].as<bool>()
+    : uvl_maneuver_ignore_vertical_;
   single_lightbar_update_enabled_ = yaml["single_lightbar_update_enabled"].IsDefined()
     ? yaml["single_lightbar_update_enabled"].as<bool>() : single_lightbar_update_enabled_;
   uvl_independent_factor_nis_gate_ = yaml["uvl_independent_factor_nis_gate"].IsDefined()
@@ -428,6 +437,12 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
       max_prediction_gap_ <= tracker_time_policy::large_dt_warning_seconds) {
     throw std::runtime_error("Invalid tracker_max_prediction_gap configuration");
   }
+  if (!std::isfinite(uvl_vertical_r_scale_) ||
+      uvl_vertical_r_scale_ < 1.0 || uvl_vertical_r_scale_ > 1e4 ||
+      !std::isfinite(uvl_vertical_robust_threshold_sigma_) ||
+      uvl_vertical_robust_threshold_sigma_ < 0.0) {
+    throw std::runtime_error("Invalid UVL vertical robustness configuration");
+  }
   if (!std::isfinite(candidate_separation_min_m_) ||
       candidate_separation_min_m_ <= 0.0 || candidate_separation_min_m_ > 5.0) {
     throw std::runtime_error("Invalid candidate_target_separation_m configuration");
@@ -440,6 +455,9 @@ void Tracker::configure_observation_model(Target & target) const
   target.set_uvl_noise_model(
     uvl_sigma_angle_, uvl_sigma_px_by_length_ratio_,
     uvl_sigma_length_by_length_ratio_);
+  target.set_uvl_vertical_robustness(
+    uvl_vertical_r_scale_, uvl_vertical_robust_threshold_sigma_,
+    uvl_maneuver_ignore_vertical_);
   if (target.name == ArmorName::outpost) {
     // 前哨站为固定三板旋转体，抑制车身 roll/pitch 随机游走。
     target.set_awakening_process_noise(

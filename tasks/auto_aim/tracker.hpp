@@ -314,6 +314,9 @@ private:
   double uvl_sigma_angle_ = 0.1;
   double uvl_sigma_px_by_length_ratio_ = 0.2;
   double uvl_sigma_length_by_length_ratio_ = 0.3;
+  double uvl_vertical_r_scale_ = 1.0;
+  double uvl_vertical_robust_threshold_sigma_ = 1.5;
+  bool uvl_maneuver_ignore_vertical_ = true;
   bool single_lightbar_update_enabled_ = true;
   // 独立灯条四维 UVL 因子的更新前 NIS 门限；0 表示关闭。
   double uvl_independent_factor_nis_gate_ = 0.0;
