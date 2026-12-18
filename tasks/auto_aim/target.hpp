@@ -159,7 +159,9 @@ public:
     std::optional<double> max_abs_angular_velocity = std::nullopt,
     TargetUpdateTrace * update_trace = nullptr,
     // NIS 门限为四维卡方量；0 表示关闭，仅用于独立灯条因子。
-    double independent_factor_nis_gate = 0.0);
+    double independent_factor_nis_gate = 0.0,
+    double gimbal_motion_extra_sigma_u_px = 0.0,
+    double gimbal_motion_extra_sigma_v_px = 0.0);
 
   // 对机械尺寸已知的车辆持续约束两组装甲半径。variance 的单位为 m²；
   // 该约束会清除几何量与运动状态的错误互协方差，避免不可观测半径退化。

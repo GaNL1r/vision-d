@@ -101,6 +101,12 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   uvl_maneuver_ignore_vertical_ = yaml["uvl_maneuver_ignore_vertical"].IsDefined()
     ? yaml["uvl_maneuver_ignore_vertical"].as<bool>()
     : uvl_maneuver_ignore_vertical_;
+  uvl_gimbal_vel_sigma_ms_ = yaml["uvl_gimbal_vel_sigma_ms"].IsDefined()
+    ? yaml["uvl_gimbal_vel_sigma_ms"].as<double>()
+    : uvl_gimbal_vel_sigma_ms_;
+  uvl_gimbal_acc_tau_ms_ = yaml["uvl_gimbal_acc_tau_ms"].IsDefined()
+    ? yaml["uvl_gimbal_acc_tau_ms"].as<double>()
+    : uvl_gimbal_acc_tau_ms_;
   single_lightbar_update_enabled_ = yaml["single_lightbar_update_enabled"].IsDefined()
     ? yaml["single_lightbar_update_enabled"].as<bool>() : single_lightbar_update_enabled_;
   uvl_independent_factor_nis_gate_ = yaml["uvl_independent_factor_nis_gate"].IsDefined()
@@ -440,13 +446,78 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   if (!std::isfinite(uvl_vertical_r_scale_) ||
       uvl_vertical_r_scale_ < 1.0 || uvl_vertical_r_scale_ > 1e4 ||
       !std::isfinite(uvl_vertical_robust_threshold_sigma_) ||
-      uvl_vertical_robust_threshold_sigma_ < 0.0) {
-    throw std::runtime_error("Invalid UVL vertical robustness configuration");
+      uvl_vertical_robust_threshold_sigma_ < 0.0 ||
+      !std::isfinite(uvl_gimbal_vel_sigma_ms_) ||
+      uvl_gimbal_vel_sigma_ms_ < 0.0 || uvl_gimbal_vel_sigma_ms_ > 50.0 ||
+      !std::isfinite(uvl_gimbal_acc_tau_ms_) ||
+      uvl_gimbal_acc_tau_ms_ < 0.0 || uvl_gimbal_acc_tau_ms_ > 50.0) {
+    throw std::runtime_error("Invalid UVL vertical/motion robustness configuration");
   }
   if (!std::isfinite(candidate_separation_min_m_) ||
       candidate_separation_min_m_ <= 0.0 || candidate_separation_min_m_ > 5.0) {
     throw std::runtime_error("Invalid candidate_target_separation_m configuration");
   }
+}
+
+void Tracker::update_gimbal_motion_estimate(std::chrono::steady_clock::time_point t)
+{
+  const Eigen::Matrix3d R_curr = solver_.R_gimbal2world();
+  if (!R_curr.allFinite()) {
+    gimbal_motion_extra_sigma_u_px_ = 0.0;
+    gimbal_motion_extra_sigma_v_px_ = 0.0;
+    return;
+  }
+  const double dt = has_prev_gimbal_motion_
+    ? std::chrono::duration<double>(t - prev_gimbal_motion_t_).count()
+    : 0.0;
+  if (!has_prev_gimbal_motion_ || !std::isfinite(dt) || dt <= 5e-4 || dt > 0.15) {
+    has_prev_gimbal_motion_ = true;
+    prev_gimbal_to_world_ = R_curr;
+    prev_gimbal_motion_t_ = t;
+    prev_gimbal_yaw_vel_rad_s_ = 0.0;
+    prev_gimbal_pitch_vel_rad_s_ = 0.0;
+    filtered_gimbal_yaw_acc_rad_s2_ = 0.0;
+    filtered_gimbal_pitch_acc_rad_s2_ = 0.0;
+    gimbal_motion_extra_sigma_u_px_ = 0.0;
+    gimbal_motion_extra_sigma_v_px_ = 0.0;
+    return;
+  }
+
+  // 在云台体坐标系（ROS FLU：+Z 偏航、+Y 俯仰）计算相邻帧旋转速度与角加速度。
+  const Eigen::AngleAxisd aa(prev_gimbal_to_world_.transpose() * R_curr);
+  const Eigen::Vector3d omega_g =
+    (std::isfinite(aa.angle()) && aa.axis().allFinite() && std::abs(aa.angle()) > 1e-12)
+      ? Eigen::Vector3d(aa.axis() * (aa.angle() / dt))
+      : Eigen::Vector3d::Zero();
+  const double yaw_vel = std::clamp(omega_g.z(), -20.0, 20.0);
+  const double pitch_vel = std::clamp(omega_g.y(), -20.0, 20.0);
+
+  constexpr double kAccEmaTauSeconds = 0.012;
+  constexpr double kMaxAccRadS2 = 200.0;
+  const double raw_yaw_acc =
+    std::clamp((yaw_vel - prev_gimbal_yaw_vel_rad_s_) / dt, -kMaxAccRadS2, kMaxAccRadS2);
+  const double raw_pitch_acc =
+    std::clamp((pitch_vel - prev_gimbal_pitch_vel_rad_s_) / dt, -kMaxAccRadS2, kMaxAccRadS2);
+  const double alpha = 1.0 - std::exp(-dt / kAccEmaTauSeconds);
+  filtered_gimbal_yaw_acc_rad_s2_ += alpha * (raw_yaw_acc - filtered_gimbal_yaw_acc_rad_s2_);
+  filtered_gimbal_pitch_acc_rad_s2_ += alpha * (raw_pitch_acc - filtered_gimbal_pitch_acc_rad_s2_);
+
+  prev_gimbal_to_world_ = R_curr;
+  prev_gimbal_motion_t_ = t;
+  prev_gimbal_yaw_vel_rad_s_ = yaw_vel;
+  prev_gimbal_pitch_vel_rad_s_ = pitch_vel;
+
+  const double fx = std::max(0.0, solver_.fx());
+  const double fy = std::max(0.0, solver_.fy());
+  const double vel_s = uvl_gimbal_vel_sigma_ms_ * 1e-3;
+  const double acc_s = uvl_gimbal_acc_tau_ms_ * 1e-3;
+  const double acc_s2 = acc_s * acc_s;
+  gimbal_motion_extra_sigma_u_px_ = std::hypot(
+    vel_s * std::abs(yaw_vel) * fx,
+    acc_s2 * std::abs(filtered_gimbal_yaw_acc_rad_s2_) * fx);
+  gimbal_motion_extra_sigma_v_px_ = std::hypot(
+    vel_s * std::abs(pitch_vel) * fy,
+    acc_s2 * std::abs(filtered_gimbal_pitch_acc_rad_s2_) * fy);
 }
 
 void Tracker::configure_observation_model(Target & target) const
@@ -810,6 +881,7 @@ std::list<Target> Tracker::track(
   rejected_unknown_geometry_ = false;
   auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
+  update_gimbal_motion_estimate(t);
 
   // 单次 100 ms 左右的图像采集抖动不能直接重建目标；EKF 会使用真实 dt
   // 增大预测协方差，再由关联门控、NIS 和几何发散检查判断观测是否可信。
@@ -902,6 +974,7 @@ std::tuple<DetectionResult, std::list<Target>> Tracker::track(
 
   auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
+  update_gimbal_motion_estimate(t);
 
   // 与单路 Tracker 保持一致：短时抖动继续使用真实 dt，超过安全边界才重建。
   if (state_ != "lost" && dt > tracker_time_policy::large_dt_warning_seconds) {
@@ -1972,7 +2045,9 @@ bool Tracker::update_target(
         frame_uvl_bars, solver_, uvl_iteration_num_, max_abs_angular_velocity,
         association_update_trace_enabled_ || uvl_jsonl_diagnostics_enabled_
           ? &frame_uvl_trace : nullptr,
-        uvl_independent_factor_nis_gate_);
+        uvl_independent_factor_nis_gate_,
+        gimbal_motion_extra_sigma_u_px_,
+        gimbal_motion_extra_sigma_v_px_);
       if (uvl_jsonl_diagnostics_enabled_) {
         uvl_frame_trace_.update_attempted = frame_uvl_trace.attempted;
         uvl_frame_trace_.update_accepted = frame_uvl_accepted;

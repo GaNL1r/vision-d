@@ -587,7 +587,9 @@ bool Target::update_uvl_bars(
   const Solver & solver, int iteration_num,
   std::optional<double> max_abs_angular_velocity,
   TargetUpdateTrace * update_trace,
-  double independent_factor_nis_gate)
+  double independent_factor_nis_gate,
+  double gimbal_motion_extra_sigma_u_px,
+  double gimbal_motion_extra_sigma_v_px)
 {
   if (update_trace != nullptr) {
     *update_trace = TargetUpdateTrace{};
@@ -603,6 +605,12 @@ bool Target::update_uvl_bars(
   if (!std::isfinite(independent_factor_nis_gate) || independent_factor_nis_gate < 0.0) {
     throw std::invalid_argument("Invalid independent UVL factor NIS gate");
   }
+  const double extra_sigma_u_px =
+    (std::isfinite(gimbal_motion_extra_sigma_u_px) && gimbal_motion_extra_sigma_u_px > 0.0)
+      ? gimbal_motion_extra_sigma_u_px : 0.0;
+  const double extra_sigma_v_px =
+    (std::isfinite(gimbal_motion_extra_sigma_v_px) && gimbal_motion_extra_sigma_v_px > 0.0)
+      ? gimbal_motion_extra_sigma_v_px : 0.0;
   if (max_abs_angular_velocity &&
       (!std::isfinite(*max_abs_angular_velocity) || *max_abs_angular_velocity <= 0.0)) {
     throw std::invalid_argument("Invalid angular velocity limit");
@@ -654,10 +662,18 @@ bool Target::update_uvl_bars(
     factor.R = Eigen::Matrix4d::Zero();
     const double sigma_px = uvl_sigma_px_by_length_ratio_ * pixel_length;
     const double sigma_length = uvl_sigma_length_by_length_ratio_ * pixel_length;
+    const double base_var_u = sigma_px * sigma_px / 2.0;
+    const double base_var_v = sigma_px * sigma_px / 2.0 * uvl_vertical_r_scale_;
+    // 云台切板猛加减速/高速甩动瞬间叠加弹性扭振与同步滞后方差，上限 25x（静态云台下增量为 0）。
+    constexpr double kMaxMotionExtraVarMultiple = 24.0;
+    const double motion_var_u = std::min(
+      extra_sigma_u_px * extra_sigma_u_px, kMaxMotionExtraVarMultiple * base_var_u);
+    const double motion_var_v = std::min(
+      extra_sigma_v_px * extra_sigma_v_px, kMaxMotionExtraVarMultiple * base_var_v);
     factor.R.diagonal() <<
       uvl_sigma_angle_ * uvl_sigma_angle_ / 2.0,
-      sigma_px * sigma_px / 2.0,
-      sigma_px * sigma_px / 2.0 * uvl_vertical_r_scale_,
+      base_var_u + motion_var_u,
+      base_var_v + motion_var_v,
       sigma_length * sigma_length / 2.0;
 
     const bool is_left = observation.is_left;
@@ -964,11 +980,13 @@ bool Target::update_uvl_bars(
       };
       // 地面目标的平面平移与旋转机动体现在水平 u、灯条长度 L 与双灯条宽度；
       // 开启竖直隔离时，将竖直残差 v 从机动检测与联合 NIS 能量中剥离，防止纯 Pitch 抖动误触发 Q 爆炸。
+      // 同时按云台运动附加标准差放宽水平 u 的标准化分母，防止切板甩头扭振误触发 40x 机动 Q 放大。
+      const double sigma_u_maneuver = std::hypot(sigma_px, extra_sigma_u_px);
       const double standardized_v = uvl_maneuver_ignore_vertical_
         ? 0.0
-        : std::clamp(read_data("residual_uvl_center_v") / sigma_px, -3.0, 3.0);
+        : std::clamp(read_data("residual_uvl_center_v") / std::hypot(sigma_px, extra_sigma_v_px), -3.0, 3.0);
       const Eigen::Vector4d standardized_residual(
-        std::clamp(read_data("residual_uvl_center_u") / sigma_px, -3.0, 3.0),
+        std::clamp(read_data("residual_uvl_center_u") / sigma_u_maneuver, -3.0, 3.0),
         standardized_v,
         std::clamp(read_data("residual_uvl_length") / sigma_len, -3.0, 3.0),
         std::clamp(mean_width_res / sigma_width, -3.0, 3.0));

@@ -783,6 +783,113 @@ void test_uvl_pitch_jitter_ab_suite()
   const auto g4_after4 = run_scenario("G4_gentle_slope", kAfterDualPitch, 240, 60, gentle_slope_truth, no_perturb);
   require(g4_after1.max_z_err_m < 0.08 && g4_after4.max_z_err_m < 0.12,
     "G4 gentle real slope must still track vertical z accurately");
+
+  // --- 组 5：云台切板高速甩头（150 deg/s + 2500 deg/s²）伴随弹性扭振与 4 ms 同步滞后 ---
+  {
+    const auto run_whip = [&](bool adaptive_enabled) {
+      auto now = std::chrono::steady_clock::now();
+      constexpr double kWz = 4.5;
+      constexpr double kDist = 2.75;
+      const auto armor_pose = [&](double yaw, int id) {
+        const double a_yaw = yaw + id * (CV_PI / 2.0);
+        const Eigen::Vector3d center(kDist, 0.0, 0.0);
+        const Eigen::Vector3d xyz =
+          center - Eigen::Vector3d(kRadius * std::cos(a_yaw), kRadius * std::sin(a_yaw), 0.0);
+        const Eigen::Matrix3d rot =
+          Eigen::AngleAxisd(a_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+          Eigen::AngleAxisd(15.0 * CV_PI / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        return std::pair<Eigen::Vector3d, Eigen::Matrix3d>{xyz, rot};
+      };
+      const auto init_pose = armor_pose(0.0, 0);
+      const std::vector<cv::Point2f> placeholder{
+        {0.0F, 0.0F}, {100.0F, 0.0F}, {100.0F, 50.0F}, {0.0F, 50.0F}};
+      auto_aim::Armor seed(0, 0.9F, cv::Rect(0, 0, 100, 50), placeholder);
+      seed.name = auto_aim::ArmorName::four;
+      seed.type = auto_aim::ArmorType::small;
+      seed.priority = auto_aim::ArmorPriority::first;
+      seed.xyz_in_world = init_pose.first;
+      seed.ypr_in_world = tools::eulers(init_pose.second, 2, 1, 0);
+      seed.ypd_in_world = tools::xyz2ypd(seed.xyz_in_world);
+      seed.yaw_raw = seed.ypr_in_world[0];
+
+      Eigen::VectorXd p0(13);
+      p0 << 0.05, 4.0, 0.05, 4.0, 0.05, 0.5, 0.05, 4.0, 4e-4, 1e-6, 0.01, 0.04, 0.04;
+      auto_aim::Target target(seed, now, kRadius, 4, p0);
+      target.set_radius_delta_constraint(0.0, 1e-6);
+      target.set_awakening_process_noise({40.0, 40.0, 0.1}, 30.0, 1e-7, 1e-7, 4e-3);
+      target.set_uvl_noise_model(0.1, 0.2, 0.3);
+
+      double max_v_err = 0.0;
+      double max_w_err = 0.0;
+      double peak_planar_q = 1.0;
+      constexpr double kDegToRad = CV_PI / 180.0;
+      for (int step = 0; step < 240; ++step) {
+        const double t_s = step * kDtS;
+        const double true_yaw = tools::limit_rad(kWz * t_s);
+        // 模拟切板周期（~3 Hz）云台往返猛甩：±4° 正弦摆动 + 3 倍频急启急停，峰值 ~150 deg/s, ~2800 deg/s²
+        double gimbal_yaw = 0.0;
+        double gimbal_yv = 0.0;
+        double gimbal_ya = 0.0;
+        if (step >= 60) {
+          const double w1 = 2.0 * CV_PI * 3.0;
+          const double w3 = 2.0 * CV_PI * 9.0;
+          const double a1 = 4.0 * kDegToRad;
+          const double a3 = 0.9 * kDegToRad;
+          gimbal_yaw = a1 * std::sin(w1 * t_s) + a3 * std::sin(w3 * t_s);
+          gimbal_yv = a1 * w1 * std::cos(w1 * t_s) + a3 * w3 * std::cos(w3 * t_s);
+          gimbal_ya = -a1 * w1 * w1 * std::sin(w1 * t_s) - a3 * w3 * w3 * std::sin(w3 * t_s);
+        }
+        // 物理畸变：4 ms 一阶同步滞后 + (10 ms)^2 二阶扭振滞后 -> 转化为真实相机姿态偏离回传姿态
+        const double uncomp_yaw_err = 0.004 * gimbal_yv + 1e-4 * gimbal_ya;
+        const Eigen::Quaterniond q_true_cam(
+          Eigen::AngleAxisd(gimbal_yaw + uncomp_yaw_err, Eigen::Vector3d::UnitZ()).toRotationMatrix());
+        const Eigen::Quaterniond q_reported(
+          Eigen::AngleAxisd(gimbal_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix());
+
+        if (step > 0) {
+          now += dt_us;
+          target.predict(now);
+        }
+
+        // 用真实相机姿态投影像素，再用回传姿态更新 EKF
+        solver.set_gimbal_to_world(q_true_cam);
+        std::vector<auto_aim::UVLBarObservation> bars;
+        for (int id = 0; id < 4; ++id) {
+          const double a_yaw = true_yaw + id * (CV_PI / 2.0);
+          if (-std::cos(a_yaw) < 0.52) continue;
+          const auto pose = armor_pose(true_yaw, id);
+          const auto pts = solver.reproject_armor_pose(pose.first, pose.second, seed.type);
+          if (pts.size() != 4) continue;
+          bars.push_back({pts[0], pts[3], id, true, false});
+          bars.push_back({pts[1], pts[2], id, false, false});
+        }
+        solver.set_gimbal_to_world(q_reported);
+        const double extra_u = adaptive_enabled
+          ? std::hypot(0.003 * std::abs(gimbal_yv) * solver.fx(),
+                       1e-4 * std::abs(gimbal_ya) * solver.fx())
+          : 0.0;
+        if (!bars.empty()) {
+          require(target.update_uvl_bars(bars, solver, 5, std::nullopt, nullptr, 0.0, extra_u, 0.0),
+            "G5 gimbal whip UVL update must succeed");
+        }
+        if (step >= 65) {
+          const auto x = target.ekf_x();
+          max_v_err = std::max(max_v_err, std::hypot(x[1], x[3]));
+          max_w_err = std::max(max_w_err, std::abs(x[7] - kWz));
+          peak_planar_q = std::max(peak_planar_q, target.planar_q_scale());
+        }
+      }
+      std::cout << "  [AB G5_gimbal_whip | " << (adaptive_enabled ? "AFTER(vel+acc R)" : "BEFORE(fixed R)")
+                << "] max_v_err=" << max_v_err << "m/s"
+                << " max_w_err=" << max_w_err << "rad/s"
+                << " peak_planarQ=" << peak_planar_q << "\n";
+      return std::tuple<double, double, double>{max_v_err, max_w_err, peak_planar_q};
+    };
+    const auto [v_bef, w_bef, q_bef] = run_whip(false);
+    const auto [v_aft, w_aft, q_aft] = run_whip(true);
+    require(v_aft < v_bef * 0.65 && w_aft < w_bef * 0.80 && q_aft <= q_bef,
+      "G5 gimbal motion adaptive R must substantially cut spurious v/w under whip torsion+lag");
+  }
 }
 
 void test_fast_rollout_and_direct_projection_equivalence()
