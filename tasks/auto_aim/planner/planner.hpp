@@ -670,6 +670,8 @@ private:
   double fire_thresh_;
   // 重装：yaw 对准整车旋转中心，pitch 仍使用装甲板瞄准点。
   bool yaw_to_center_ = false;
+  // 重装专用：yaw 追中心时跳过 TX 换板 MPC，直接把中心参考角作为 TX 角。默认关闭。
+  bool tx_direct_center_yaw_ = false;
   double yaw_center_tau_ = 0.03;
   double yaw_center_max_rate_ = 120.0 / 57.3;
   YawCenterFilter yaw_center_filter_;

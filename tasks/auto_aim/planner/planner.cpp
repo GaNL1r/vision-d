@@ -551,6 +551,8 @@ Planner::Planner(
   tx_follow_rate_rad_s_ = tx_follow_rate_deg_s * 3.14159265358979323846 / 180.0;
   switch_preview_tx_enabled_ = yaml["planner_switch_preview_tx_enabled"].IsDefined()
     ? yaml["planner_switch_preview_tx_enabled"].as<bool>() : false;
+  tx_direct_center_yaw_ = yaml["planner_tx_direct_center_yaw"].IsDefined()
+    ? yaml["planner_tx_direct_center_yaw"].as<bool>() : false;
   tx_mpc_rho_ = yaml["planner_tx_mpc_rho"].IsDefined()
     ? yaml["planner_tx_mpc_rho"].as<double>() : 1.0;
   if (switch_preview_tx_enabled_ && tx_follow_rate_rad_s_ <= 0.0) {
@@ -1678,9 +1680,40 @@ void Planner::prepare_control_yaw(
     std::chrono::steady_clock::time_point preview_origin,
     const TxSettlingReference * settling_reference)
 {
-    prepare_tx_yaw(
-        plan, target_generation, armor_id, now, switch_preview,
-        preview_origin, &feedback, true, settling_reference);
+    if (tx_direct_center_yaw_ && yaw_to_center_) {
+        if (!plan.diagnostic_valid || armor_id < 0 ||
+            !plan.command_target_yaw_reference_valid ||
+            !std::isfinite(plan.command_target_yaw)) {
+            reset_tx_yaw();
+            plan.tx_execution_path = TxExecutionPath::invalid;
+            plan.tx_yaw_valid = false;
+            plan.control = false;
+            plan.fire = false;
+            return;
+        }
+        // 重装 yaw 追整车中心时，各装甲板切换对中心 yaw 没有意义；
+        // 直接透传中心参考角，避免低频帧率下 TX 换板 MPC 状态机振荡。
+        const double target_yaw = tools::limit_rad(plan.command_target_yaw);
+        plan.tx_raw_yaw = static_cast<float>(target_yaw);
+        plan.tx_yaw = static_cast<float>(target_yaw);
+        plan.tx_yaw_valid = true;
+        plan.tx_yaw_vel_rad_s = static_cast<float>(
+            std::isfinite(plan.command_target_yaw_vel)
+                ? plan.command_target_yaw_vel : 0.0);
+        plan.tx_yaw_acc_rad_s2 = 0.0F;
+        plan.tx_preview_advance_yaw = 0.0F;
+        plan.tx_yaw_spike_suppressed = false;
+        plan.tx_step_yaw_rad = 0.0;
+        plan.tx_to_raw_error_rad = 0.0;
+        plan.tx_armor_switch = false;
+        plan.tx_timeline_phase = 0;
+        plan.tx_settling_exited = true;
+        plan.tx_execution_path = TxExecutionPath::direct_tracking;
+    } else {
+        prepare_tx_yaw(
+            plan, target_generation, armor_id, now, switch_preview,
+            preview_origin, &feedback, true, settling_reference);
+    }
     plan.control = plan.control && plan.tx_yaw_valid;
     if (!plan.control) {
         plan.fire = false;

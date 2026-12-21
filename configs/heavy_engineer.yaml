@@ -196,6 +196,7 @@ aim_bullet_speed_mps: 13.0 # m/s；WUST 重装固定弹速（对齐 heavy_engine
 fire_thresh: 0.003 # rad，规划参考误差与 TX 偏差上限
 planner_tx_follow_rate_deg_s: 35 # 普通跟踪阶段异常恢复限速；切板 MPC 不限制角速度
 planner_switch_preview_tx_enabled: true # 两帧确认后由 TX MPC 跟踪 Planner 统一时间轴预览；按当前板 TX 偏差门控开火
+planner_tx_direct_center_yaw: true # 重装专用：yaw 追旋转中心时直接透传中心参考角，不走换板 TX MPC
 # TX 前馈缩放只影响最终发送量；每轴、每类独立配置，单位为比例，范围 [0, 1]。
 planner_tx_yaw_velocity_ff_scale: 1.0 # Yaw 速度前馈缩放
 planner_tx_pitch_velocity_ff_scale: 1.0 # Pitch 速度前馈缩放
