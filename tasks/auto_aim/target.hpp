@@ -159,7 +159,9 @@ public:
     std::optional<double> max_abs_angular_velocity = std::nullopt,
     TargetUpdateTrace * update_trace = nullptr,
     // NIS 门限为四维卡方量；0 表示关闭，仅用于独立灯条因子。
-    double independent_factor_nis_gate = 0.0);
+    double independent_factor_nis_gate = 0.0,
+    double gimbal_motion_extra_sigma_u_px = 0.0,
+    double gimbal_motion_extra_sigma_v_px = 0.0);
 
   // 对机械尺寸已知的车辆持续约束两组装甲半径。variance 的单位为 m²；
   // 该约束会清除几何量与运动状态的错误互协方差，避免不可观测半径退化。
@@ -182,6 +184,13 @@ public:
   void set_uvl_noise_model(
     double sigma_angle, double sigma_px_by_length_ratio,
     double sigma_length_by_length_ratio);
+  // 配置抗云台 Pitch 抖动的竖直鲁棒参数：
+  // - vertical_r_scale: 竖直像素观测方差 R(2,2) 的常驻放大倍率（默认 1.0，>=1.0）
+  // - huber_threshold_sigma: 先验竖直残差 Huber 降权阈值（默认 1.5；0 表示关闭）
+  // - ignore_vertical_in_maneuver: 是否将竖直残差从机动 Q 放大检测中排除（默认 true）
+  void set_uvl_vertical_robustness(
+    double vertical_r_scale, double huber_threshold_sigma,
+    bool ignore_vertical_in_maneuver);
   // 配置俯仰、距离和装甲 yaw 的观测方差模型；对数项系数和偏置均为方差参数。
   void set_measurement_noise_model(
     double elevation_variance, double distance_log_scale, double distance_offset,
@@ -249,6 +258,9 @@ private:
   double uvl_sigma_angle_ = 0.1;
   double uvl_sigma_px_by_length_ratio_ = 0.2;
   double uvl_sigma_length_by_length_ratio_ = 0.3;
+  double uvl_vertical_r_scale_ = 1.0;
+  double uvl_vertical_robust_threshold_sigma_ = 1.5;
+  bool uvl_maneuver_ignore_vertical_ = true;
   // 持续机动检测状态：仅在多帧同向标准化残差 (u, v, length, width) 或平滑先验 NIS 持续超限时
   // 才抬高水平过程噪声，避免静止/匀速小陀螺上因单帧检测抖动误触发导致 plan_target_yaw 不平滑。
   Eigen::Vector4d uvl_innovation_bias_ema_ = Eigen::Vector4d::Zero();

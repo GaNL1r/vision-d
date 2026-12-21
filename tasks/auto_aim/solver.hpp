@@ -35,6 +35,8 @@ public:
   explicit Solver(const std::string & config_path);
 
   Eigen::Matrix3d R_gimbal2world() const;
+  double fx() const noexcept { return fx_; }
+  double fy() const noexcept { return fy_; }
 
   void set_R_gimbal2world(const Eigen::Quaterniond & q);
 

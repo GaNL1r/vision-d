@@ -207,6 +207,8 @@ public:
   ArmorName tracked_label() const;
   // 丢失发生在本帧 EKF 更新之后时，仍可只读记录触发丢失的滤波诊断。
   const Target * diagnostic_target() const;
+  double gimbal_motion_extra_sigma_u_px() const noexcept { return gimbal_motion_extra_sigma_u_px_; }
+  double gimbal_motion_extra_sigma_v_px() const noexcept { return gimbal_motion_extra_sigma_v_px_; }
 
   std::list<Target> track(
     std::list<Armor> & armors, std::chrono::steady_clock::time_point t,
@@ -314,6 +316,21 @@ private:
   double uvl_sigma_angle_ = 0.1;
   double uvl_sigma_px_by_length_ratio_ = 0.2;
   double uvl_sigma_length_by_length_ratio_ = 0.3;
+  double uvl_vertical_r_scale_ = 1.0;
+  double uvl_vertical_robust_threshold_sigma_ = 1.5;
+  bool uvl_maneuver_ignore_vertical_ = true;
+  // 云台角速度（一阶同步/曝光模糊，ms）与角加速度（二阶支架扭振/IMU 滤波滞后，ms）自适应观测降权参数；0 表示关闭。
+  double uvl_gimbal_vel_sigma_ms_ = 3.0;
+  double uvl_gimbal_acc_tau_ms_ = 10.0;
+  bool has_prev_gimbal_motion_ = false;
+  Eigen::Matrix3d prev_gimbal_to_world_ = Eigen::Matrix3d::Identity();
+  std::chrono::steady_clock::time_point prev_gimbal_motion_t_{};
+  double prev_gimbal_yaw_vel_rad_s_ = 0.0;
+  double prev_gimbal_pitch_vel_rad_s_ = 0.0;
+  double filtered_gimbal_yaw_acc_rad_s2_ = 0.0;
+  double filtered_gimbal_pitch_acc_rad_s2_ = 0.0;
+  double gimbal_motion_extra_sigma_u_px_ = 0.0;
+  double gimbal_motion_extra_sigma_v_px_ = 0.0;
   bool single_lightbar_update_enabled_ = true;
   // 独立灯条四维 UVL 因子的更新前 NIS 门限；0 表示关闭。
   double uvl_independent_factor_nis_gate_ = 0.0;
@@ -364,6 +381,7 @@ private:
   std::deque<ArmorName> recent_names_;
 
   void state_machine(bool found);
+  void update_gimbal_motion_estimate(std::chrono::steady_clock::time_point t);
   void configure_observation_model(Target & target) const;
   // 枚举首板 IPPE 双解与邻板 ID，返回通过联合像素拟合的整车状态和首板姿态。
   std::optional<std::pair<Target, Armor>> build_joint_standard_target(

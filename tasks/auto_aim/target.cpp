@@ -587,7 +587,9 @@ bool Target::update_uvl_bars(
   const Solver & solver, int iteration_num,
   std::optional<double> max_abs_angular_velocity,
   TargetUpdateTrace * update_trace,
-  double independent_factor_nis_gate)
+  double independent_factor_nis_gate,
+  double gimbal_motion_extra_sigma_u_px,
+  double gimbal_motion_extra_sigma_v_px)
 {
   if (update_trace != nullptr) {
     *update_trace = TargetUpdateTrace{};
@@ -603,6 +605,12 @@ bool Target::update_uvl_bars(
   if (!std::isfinite(independent_factor_nis_gate) || independent_factor_nis_gate < 0.0) {
     throw std::invalid_argument("Invalid independent UVL factor NIS gate");
   }
+  const double extra_sigma_u_px =
+    (std::isfinite(gimbal_motion_extra_sigma_u_px) && gimbal_motion_extra_sigma_u_px > 0.0)
+      ? gimbal_motion_extra_sigma_u_px : 0.0;
+  const double extra_sigma_v_px =
+    (std::isfinite(gimbal_motion_extra_sigma_v_px) && gimbal_motion_extra_sigma_v_px > 0.0)
+      ? gimbal_motion_extra_sigma_v_px : 0.0;
   if (max_abs_angular_velocity &&
       (!std::isfinite(*max_abs_angular_velocity) || *max_abs_angular_velocity <= 0.0)) {
     throw std::invalid_argument("Invalid angular velocity limit");
@@ -654,10 +662,18 @@ bool Target::update_uvl_bars(
     factor.R = Eigen::Matrix4d::Zero();
     const double sigma_px = uvl_sigma_px_by_length_ratio_ * pixel_length;
     const double sigma_length = uvl_sigma_length_by_length_ratio_ * pixel_length;
+    const double base_var_u = sigma_px * sigma_px / 2.0;
+    const double base_var_v = sigma_px * sigma_px / 2.0 * uvl_vertical_r_scale_;
+    // 云台切板猛加减速/高速甩动瞬间叠加弹性扭振与同步滞后方差，上限 25x（静态云台下增量为 0）。
+    constexpr double kMaxMotionExtraVarMultiple = 24.0;
+    const double motion_var_u = std::min(
+      extra_sigma_u_px * extra_sigma_u_px, kMaxMotionExtraVarMultiple * base_var_u);
+    const double motion_var_v = std::min(
+      extra_sigma_v_px * extra_sigma_v_px, kMaxMotionExtraVarMultiple * base_var_v);
     factor.R.diagonal() <<
       uvl_sigma_angle_ * uvl_sigma_angle_ / 2.0,
-      sigma_px * sigma_px / 2.0,
-      sigma_px * sigma_px / 2.0,
+      base_var_u + motion_var_u,
+      base_var_v + motion_var_v,
       sigma_length * sigma_length / 2.0;
 
     const bool is_left = observation.is_left;
@@ -783,17 +799,24 @@ bool Target::update_uvl_bars(
     factor_trace.armor_id = id;
     factor_trace.is_left = observation.is_left;
     factor_trace.independent = observation.independent;
+    // 从建轨首帧起即对超阈值纯竖直离群残差启用 Huber 降权，避免 Pitch 抖动/丢锁重捕前 5 帧
+    // 把俯仰冲击泄成虚假速度、距离跳变或车体倾角飞跃；正常阈值内观测保持原始权重。
+    const bool enable_vertical_robust_weight =
+      awakening_process_noise_enabled_ && uvl_vertical_robust_threshold_sigma_ > 0.0;
     const bool needs_nis = update_trace != nullptr || outpost_converged ||
+      enable_vertical_robust_weight ||
       (observation.independent && independent_factor_nis_gate > 0.0);
     bool has_cached_prior = false;
     Eigen::VectorXd cached_prior_predicted;
     Eigen::MatrixXd cached_prior_jacobian;
+    double prior_v_innovation = 0.0;
     if (needs_nis) {
       try {
         // NIS 固定使用本帧更新前先验和原始 R，门控与日志因此采用同一统计量；
         // 同时缓存先验预测与雅可比，供 ESEKF 首轮迭代直接复用。
         cached_prior_predicted = eval_predict(prior_ekf.x);
         const Eigen::VectorXd innovation = factor.residual(cached_prior_predicted, factor.z);
+        prior_v_innovation = innovation.size() >= 3 ? innovation[2] : 0.0;
         cached_prior_jacobian = eval_jacobian(prior_ekf.x);
         has_cached_prior = cached_prior_predicted.allFinite() && cached_prior_jacobian.allFinite();
         const Eigen::MatrixXd S =
@@ -814,6 +837,16 @@ bool Target::update_uvl_bars(
         }
       } catch (const std::exception &) {
         // 投影或雅可比诊断失败时保留因子，不能因门控计算失败静默丢观测。
+      }
+    }
+    if (enable_vertical_robust_weight && has_cached_prior && std::isfinite(prior_v_innovation)) {
+      // 云台 Pitch 抖动会带来纯竖直 v 离群残差；按未放大的几何像素标准差判断离群程度，
+      // 对 R(2,2) 做 Huber 平方膨胀，切断单轴俯仰冲击向水平位置、速度、偏航与车体倾角的耦合。
+      const double sigma_v_base = std::max(1e-3, sigma_px * 0.7071067811865475);
+      const double abs_v_sigma = std::abs(prior_v_innovation) / sigma_v_base;
+      if (abs_v_sigma > uvl_vertical_robust_threshold_sigma_) {
+        const double ratio = abs_v_sigma / uvl_vertical_robust_threshold_sigma_;
+        factor.R(2, 2) *= std::min(ratio * ratio, 100.0);
       }
     }
     if (has_cached_prior) {
@@ -945,13 +978,42 @@ bool Target::update_uvl_bars(
         const auto it = ekf_.data.find(key);
         return (it != ekf_.data.end() && std::isfinite(it->second)) ? it->second : 0.0;
       };
+      // 地面目标的平面平移与旋转机动体现在水平 u、灯条长度 L 与双灯条宽度；
+      // 开启竖直隔离时，将竖直残差 v 从机动检测与联合 NIS 能量中剥离，防止纯 Pitch 抖动误触发 Q 爆炸。
+      // 同时按云台运动附加标准差放宽水平 u 的标准化分母，防止切板甩头扭振误触发 40x 机动 Q 放大。
+      const double sigma_u_maneuver = std::hypot(sigma_px, extra_sigma_u_px);
+      const double standardized_v = uvl_maneuver_ignore_vertical_
+        ? 0.0
+        : std::clamp(read_data("residual_uvl_center_v") / std::hypot(sigma_px, extra_sigma_v_px), -3.0, 3.0);
       const Eigen::Vector4d standardized_residual(
-        std::clamp(read_data("residual_uvl_center_u") / sigma_px, -3.0, 3.0),
-        std::clamp(read_data("residual_uvl_center_v") / sigma_px, -3.0, 3.0),
+        std::clamp(read_data("residual_uvl_center_u") / sigma_u_maneuver, -3.0, 3.0),
+        standardized_v,
         std::clamp(read_data("residual_uvl_length") / sigma_len, -3.0, 3.0),
         std::clamp(mean_width_res / sigma_width, -3.0, 3.0));
-      const double normalized_nis = chi2_95 > 0.0
-        ? std::clamp(nis_it->second / chi2_95, 0.0, 5.0) : 0.0;
+      const double joint_nis_ratio = chi2_95 > 0.0 ? nis_it->second / chi2_95 : 0.0;
+      double normalized_nis = std::clamp(joint_nis_ratio, 0.0, 5.0);
+      if (uvl_maneuver_ignore_vertical_) {
+        double non_vertical_energy = 0.0;
+        for (std::size_t fi = 0; fi < factors.size() &&
+             4 * static_cast<Eigen::Index>(fi) + 3 < ekf_.last_innovation.size(); ++fi) {
+          const Eigen::Index base = 4 * static_cast<Eigen::Index>(fi);
+          const auto & R_f = factors[fi].R;
+          const double ra = ekf_.last_innovation[base + 0];
+          const double ru = ekf_.last_innovation[base + 1];
+          const double rl = ekf_.last_innovation[base + 3];
+          if (R_f(0, 0) > 1e-12) non_vertical_energy += (ra * ra) / R_f(0, 0);
+          if (R_f(1, 1) > 1e-12) non_vertical_energy += (ru * ru) / R_f(1, 1);
+          if (R_f(3, 3) > 1e-12) non_vertical_energy += (rl * rl) / R_f(3, 3);
+        }
+        const double dof_3d = static_cast<double>(factors.size() * 3);
+        const double approx_3d =
+          1.0 - 2.0 / (9.0 * dof_3d) + 1.6448536269514722 * std::sqrt(2.0 / (9.0 * dof_3d));
+        const double chi2_95_3d = dof_3d * approx_3d * approx_3d * approx_3d;
+        const double non_vertical_nis_ratio =
+          chi2_95_3d > 0.0 ? non_vertical_energy / chi2_95_3d : 0.0;
+        normalized_nis =
+          std::clamp(std::min(joint_nis_ratio, non_vertical_nis_ratio), 0.0, 5.0);
+      }
       // 按时间常数 40 ms 计算 dt-aware 衰减系数，使 60/90 Hz 仿真与 150 Hz 真机具有一致的抗噪时间窗。
       constexpr double kManeuverEmaTauSeconds = 0.04;
       const double ema_alpha =
@@ -1113,6 +1175,19 @@ void Target::set_uvl_noise_model(
   uvl_sigma_angle_ = sigma_angle;
   uvl_sigma_px_by_length_ratio_ = sigma_px_by_length_ratio;
   uvl_sigma_length_by_length_ratio_ = sigma_length_by_length_ratio;
+}
+
+void Target::set_uvl_vertical_robustness(
+  double vertical_r_scale, double huber_threshold_sigma,
+  bool ignore_vertical_in_maneuver)
+{
+  if (!std::isfinite(vertical_r_scale) || vertical_r_scale < 1.0 || vertical_r_scale > 1e4 ||
+      !std::isfinite(huber_threshold_sigma) || huber_threshold_sigma < 0.0) {
+    throw std::invalid_argument("Invalid UVL vertical robustness configuration");
+  }
+  uvl_vertical_r_scale_ = vertical_r_scale;
+  uvl_vertical_robust_threshold_sigma_ = huber_threshold_sigma;
+  uvl_maneuver_ignore_vertical_ = ignore_vertical_in_maneuver;
 }
 
 void Target::set_measurement_noise_model(

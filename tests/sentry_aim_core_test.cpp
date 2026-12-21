@@ -507,6 +507,44 @@ void test_uvl_full_armor_snaps_to_lightbars(const std::string & config_path)
             cv::norm(far_trace.observed_bars[0].bottom - shifted_yolo[3]) < 1e-4,
             "out-of-gate lightbar must not snap full_armor endpoints");
 }
+
+void test_tx_pitch_smoother()
+{
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // 1. 默认（tau=0, max_rate=0）必须完全透传，不改变既有配置行为。
+    sentry::TxPitchSmoother passthrough({0.0, 0.0});
+    require(std::abs(passthrough.update(0.1, t0) - 0.1) < 1e-12 &&
+            std::abs(passthrough.update(0.3, t0 + std::chrono::milliseconds(10)) - 0.3) < 1e-12,
+            "disabled TxPitchSmoother must pass through untouched");
+
+    // 2. 限速 25 deg/s + 一阶低通 80 ms：大阶跃单步变化不得超过 0.25 deg/10ms。
+    sentry::TxPitchSmoother smoother({80.0, 25.0});
+    require(std::abs(smoother.update(0.0, t0)) < 1e-12,
+            "first sample must initialize directly");
+    const double step1 = smoother.update(5.0 * kDegToRad, t0 + std::chrono::milliseconds(10));
+    require(step1 > 0.0 && step1 <= 0.25 * kDegToRad + 1e-9,
+            "TxPitchSmoother must clamp step delta to max_rate_deg_s * dt");
+
+    // 3. 6 Hz 俯仰抖动（±0.5 deg）在 80 ms 低通下峰峰值必须显著衰减（< 45%）。
+    smoother.reset();
+    double max_abs = 0.0;
+    for (int i = 0; i < 120; ++i) {
+        const double t_s = 0.01 * i;
+        const double raw = 0.5 * kDegToRad * std::sin(2.0 * 3.14159265358979323846 * 6.0 * t_s);
+        const double out = smoother.update(raw, t0 + std::chrono::milliseconds(10 * i));
+        if (i >= 40) max_abs = std::max(max_abs, std::abs(out));
+    }
+    require(max_abs < 0.22 * kDegToRad,
+            "TxPitchSmoother must strongly attenuate 6 Hz pitch jitter");
+
+    // 4. 超过 250 ms 断档后必须直接重置到新目标 pitch，不带历史残余。
+    const double after_gap = smoother.update(
+        -3.0 * kDegToRad, t0 + std::chrono::milliseconds(2000));
+    require(std::abs(after_gap - (-3.0 * kDegToRad)) < 1e-12,
+            "TxPitchSmoother must reset directly after >250ms tracking gap");
+}
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -522,5 +560,6 @@ int main(int argc, char ** argv)
     test_lateral_accel_feedforward();
     test_angular_accel_feedforward();
     test_uvl_full_armor_snaps_to_lightbars(argv[1]);
+    test_tx_pitch_smoother();
     return 0;
 }

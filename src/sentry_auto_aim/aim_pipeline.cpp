@@ -4,6 +4,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -55,7 +56,82 @@ auto_aim::AngularAccelFeedforwardConfig load_angular_accel_ff_config(
     }
     return cfg;
 }
+
+TxPitchSmootherConfig load_tx_pitch_smoother_config(const std::string & config_path)
+{
+    TxPitchSmootherConfig cfg{};
+    const auto yaml = YAML::LoadFile(config_path);
+    if (yaml["planner_tx_pitch_tau_ms"]) {
+        cfg.tau_ms = yaml["planner_tx_pitch_tau_ms"].as<double>();
+    }
+    if (yaml["planner_tx_pitch_max_rate_deg_s"]) {
+        cfg.max_rate_deg_s = yaml["planner_tx_pitch_max_rate_deg_s"].as<double>();
+    }
+    if (!std::isfinite(cfg.tau_ms) || cfg.tau_ms < 0.0) {
+        throw std::invalid_argument("planner_tx_pitch_tau_ms must be finite and non-negative");
+    }
+    if (!std::isfinite(cfg.max_rate_deg_s) || cfg.max_rate_deg_s < 0.0) {
+        throw std::invalid_argument(
+            "planner_tx_pitch_max_rate_deg_s must be finite and non-negative");
+    }
+    return cfg;
+}
 }  // namespace
+
+TxPitchSmoother::TxPitchSmoother(TxPitchSmootherConfig config) : config_(config) {}
+
+double TxPitchSmoother::update(
+    double raw_pitch_rad, std::chrono::steady_clock::time_point timestamp)
+{
+    if (!std::isfinite(raw_pitch_rad)) return raw_pitch_rad;
+    if (config_.tau_ms <= 0.0 && config_.max_rate_deg_s <= 0.0) {
+        initialized_ = true;
+        filtered_pitch_rad_ = raw_pitch_rad;
+        last_timestamp_ = timestamp;
+        return raw_pitch_rad;
+    }
+
+    constexpr double kResetGapSeconds = 0.25;
+    if (!initialized_) {
+        initialized_ = true;
+        filtered_pitch_rad_ = raw_pitch_rad;
+        last_timestamp_ = timestamp;
+        return filtered_pitch_rad_;
+    }
+
+    const double dt_s = std::chrono::duration<double>(timestamp - last_timestamp_).count();
+    if (!std::isfinite(dt_s) || dt_s > kResetGapSeconds) {
+        filtered_pitch_rad_ = raw_pitch_rad;
+        last_timestamp_ = timestamp;
+        return filtered_pitch_rad_;
+    }
+    if (dt_s <= 0.0) {
+        return filtered_pitch_rad_;
+    }
+
+    double next_pitch_rad = raw_pitch_rad;
+    if (config_.tau_ms > 0.0) {
+        const double alpha = 1.0 - std::exp(-dt_s / (config_.tau_ms * 1e-3));
+        next_pitch_rad = filtered_pitch_rad_ + alpha * (raw_pitch_rad - filtered_pitch_rad_);
+    }
+    if (config_.max_rate_deg_s > 0.0) {
+        constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+        const double max_step = config_.max_rate_deg_s * kDegToRad * dt_s;
+        const double delta = std::clamp(
+            next_pitch_rad - filtered_pitch_rad_, -max_step, max_step);
+        next_pitch_rad = filtered_pitch_rad_ + delta;
+    }
+    filtered_pitch_rad_ = next_pitch_rad;
+    last_timestamp_ = timestamp;
+    return filtered_pitch_rad_;
+}
+
+void TxPitchSmoother::reset() noexcept
+{
+    initialized_ = false;
+    filtered_pitch_rad_ = 0.0;
+    last_timestamp_ = {};
+}
 
 AimPipeline::AimPipeline(
     const std::string & config_path,
@@ -71,6 +147,7 @@ AimPipeline::AimPipeline(
           load_lateral_accel_ff_config(config_path),
           load_angular_accel_ff_config(config_path)),
       planner_(config_path, {}, auto_aim::PlannerMode::tx_pitch_only),
+      tx_pitch_smoother_(load_tx_pitch_smoother_config(config_path)),
       shooter_(config_path, enable_fire)
 {
     tracker_.set_uvl_jsonl_diagnostics_enabled(detailed_diagnostics_enabled);
@@ -178,7 +255,8 @@ AimPlanFrame AimPipeline::plan(
             if (result.plan.diagnostic_valid && result.plan.control) {
                 result.command.control = true;
                 result.command.yaw = result.plan.tx_yaw;
-                result.command.pitch = result.plan.pitch;
+                result.command.pitch =
+                    tx_pitch_smoother_.update(result.plan.pitch, frame_timestamp);
                 result.command_source = "planner_tx_mpc";
             }
         }
@@ -214,6 +292,7 @@ void AimPipeline::track_counterfactual(
 void AimPipeline::reset_tx_yaw()
 {
     planner_.reset_tx_yaw();
+    tx_pitch_smoother_.reset();
 }
 
 const auto_aim::Solver & AimPipeline::solver() const noexcept { return solver_; }
