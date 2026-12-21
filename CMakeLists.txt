@@ -194,6 +194,17 @@ add_executable(sentry_auto_aim_test
 )
 target_link_libraries(sentry_auto_aim_test fmt::fmt yaml-cpp auto_aim sentry_auto_aim_pipeline tools io async_video_recorder async_debug_display ${OpenCV_LIBS})
 
+# 重装专用入口：复制哨兵真机入口结构，只启用重装输出控制与独立配置。
+add_executable(heavy_engineer
+    src/heavy_engineer.cpp
+    src/heavy_engineer/heavy_output_controller.cpp
+    src/sentry_auto_aim/frame_capture_worker.cpp
+    src/sentry_auto_aim/options.cpp
+    src/sentry_auto_aim/run_summary.cpp
+    src/sentry_auto_aim/frame_telemetry.cpp
+)
+target_link_libraries(heavy_engineer fmt::fmt yaml-cpp auto_aim sentry_auto_aim_pipeline tools io async_video_recorder async_debug_display ${OpenCV_LIBS})
+
 # Daedalus Talos 共享内存闭环自瞄仿真入口（复用 YOLO 与 AimPipeline，不依赖实体相机和串口）。
 add_executable(sentry_sim_auto_aim src/sentry_sim_auto_aim.cpp)
 target_link_libraries(sentry_sim_auto_aim

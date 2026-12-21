@@ -113,7 +113,8 @@ struct FrameTelemetryInput
 // 启停事件由遥测模块统一序列化；调用方仍负责记录器生命周期。
 nlohmann::json build_run_config_telemetry(
     const Options & options,
-    std::chrono::steady_clock::time_point now);
+    std::chrono::steady_clock::time_point now,
+    const std::string & program = "sentry_auto_aim_test");
 
 nlohmann::json build_shutdown_telemetry(
     bool gimbal_sweep,

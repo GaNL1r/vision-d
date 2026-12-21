@@ -20,8 +20,10 @@ Options::Options()
 : infer_mode(auto_aim::YoloPerformanceMode::Latency) {}
 
 Options read_options(
-    const cv::CommandLineParser & cli, int argc, char * const argv[])
+    const cv::CommandLineParser & cli, int argc, char * const argv[],
+    const std::string & runtime_section)
 {
+    const std::string runtime_label = "runtime." + runtime_section;
     // OpenCV 参数解析器会忽略未知选项；运行行为统一从 YAML 读取，避免旧参数静默失效。
     constexpr std::array<const char *, 11> runtime_cli_options{
         "--show", "--enable-tx", "--enable-fire", "--debug-udp", "--debug-jsonl",
@@ -32,7 +34,7 @@ Options read_options(
         const std::string argument(argv[index]);
         if (argument == "--planner-mode" || argument.rfind("--planner-mode=", 0) == 0) {
             throw std::invalid_argument(
-                "--planner-mode is removed; sentry_auto_aim_test uses tx_pitch_only");
+                "--planner-mode is removed; " + runtime_section + " uses tx_pitch_only");
         }
         const bool moved_option = std::any_of(
             runtime_cli_options.begin(), runtime_cli_options.end(),
@@ -42,7 +44,7 @@ Options read_options(
             });
         if (moved_option) {
             throw std::invalid_argument(
-                "Runtime options moved to runtime.sentry_auto_aim_test in YAML; "
+                "Runtime options moved to " + runtime_label + " in YAML; "
                 "--infer-workers and --infer-mode remain available for A/B runs");
         }
     }
@@ -56,11 +58,11 @@ Options read_options(
     }
     YAML::Node runtime(YAML::NodeType::Map);
     if (runtime_root) {
-        const auto configured_runtime = runtime_root["sentry_auto_aim_test"];
+        const auto configured_runtime = runtime_root[runtime_section];
         if (configured_runtime) runtime = configured_runtime;
     }
     if (runtime && !runtime.IsMap()) {
-        throw std::invalid_argument("runtime.sentry_auto_aim_test must be a YAML map");
+        throw std::invalid_argument(runtime_label + " must be a YAML map");
     }
     const auto read_runtime_bool = [&runtime](const char * key, bool fallback) {
         const auto value = runtime[key];
@@ -81,7 +83,7 @@ Options read_options(
     if (configured_sweep) sweep = configured_sweep;
     if (!sweep.IsMap()) {
         throw std::invalid_argument(
-            "runtime.sentry_auto_aim_test.gimbal_sweep must be a YAML map");
+            runtime_label + ".gimbal_sweep must be a YAML map");
     }
     options.gimbal_sweep = sweep["enabled"] ? sweep["enabled"].as<bool>() : false;
     options.sweep_yaw_amplitude_deg = sweep["yaw_amplitude_deg"]
@@ -129,7 +131,7 @@ Options read_options(
     }
     if (!options.record_video_path.empty() && options.debug_jsonl_path.empty()) {
         throw std::invalid_argument(
-            "runtime.sentry_auto_aim_test.record_video_path requires debug_jsonl_path");
+            runtime_label + ".record_video_path requires debug_jsonl_path");
     }
     options.planner_tx_yaw_solver_enabled =
         options.yaml["planner_switch_preview_tx_enabled"].IsDefined() &&
@@ -138,11 +140,11 @@ Options read_options(
     // 火控位依赖控制 TX；扫动仅用于禁火的云台响应观测。
     if (options.enable_fire && !options.enable_tx) {
         throw std::invalid_argument(
-            "runtime.sentry_auto_aim_test.enable_fire requires enable_tx");
+            runtime_label + ".enable_fire requires enable_tx");
     }
     if (options.debug_jsonl_path.empty()) {
         throw std::invalid_argument(
-            "runtime.sentry_auto_aim_test.debug_jsonl_path must be configured");
+            runtime_label + ".debug_jsonl_path must be configured");
     }
     if (options.gimbal_sweep) {
         if (!options.enable_tx) {

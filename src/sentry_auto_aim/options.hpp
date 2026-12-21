@@ -64,7 +64,8 @@ struct Options
 
 // 仅解析并校验启动参数；遇到非法组合时抛异常，设备尚未创建。
 Options read_options(
-    const cv::CommandLineParser & cli, int argc, char * const argv[]);
+    const cv::CommandLineParser & cli, int argc, char * const argv[],
+    const std::string & runtime_section = "sentry_auto_aim_test");
 }  // namespace sentry
 
 #endif  // SENTRY_AUTO_AIM__OPTIONS_HPP

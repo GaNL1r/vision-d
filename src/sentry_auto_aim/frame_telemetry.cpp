@@ -50,11 +50,12 @@ nlohmann::json wire_event_json(const io::GimbalWireEvent & event)
 
 nlohmann::json build_run_config_telemetry(
     const Options & options,
-    std::chrono::steady_clock::time_point now)
+    std::chrono::steady_clock::time_point now,
+    const std::string & program)
 {
     return nlohmann::json{
       {"event", "run_config"},
-      {"program", "sentry_auto_aim_test"},
+      {"program", program},
       {"config_path", options.config_path},
       {"config_yaml", YAML::Dump(options.yaml)},
       {"infer_mode", options.infer_mode_name},
