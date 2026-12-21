@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "io/command.hpp"
+#include "io/shoot_mode.hpp"
 #include "io/socketcan.hpp"
 #include "tools/logger.hpp"
 #include "tools/thread_safe_queue.hpp"
@@ -25,13 +26,7 @@ enum Mode
 };
 const std::vector<std::string> MODES = {"idle", "auto_aim", "small_buff", "big_buff", "outpost"};
 
-// 哨兵专有
-enum ShootMode
-{
-  left_shoot,
-  right_shoot,
-  both_shoot
-};
+// 与 ShootMode 枚举顺序一致，保留旧入口使用的名称表。
 const std::vector<std::string> SHOOT_MODES = {"left_shoot", "right_shoot", "both_shoot"};
 
 class CBoard

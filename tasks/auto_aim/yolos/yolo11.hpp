@@ -19,6 +19,7 @@ public:
   YOLO11(const std::string & config_path, bool debug);
 
   std::list<Armor> detect(const cv::Mat & bgr_img, int frame_count) override;
+  std::list<Lightbar> detect_lightbars(const cv::Mat & bgr_img) override;
 
   std::list<Armor> postprocess(
     double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count) override;
@@ -30,7 +31,7 @@ private:
 
   const int class_num_ = 38;
   const float nms_threshold_ = 0.3;
-  const float score_threshold_ = 0.7;
+  float score_threshold_ = 0.7;
   double min_confidence_, binary_threshold_;
 
   ov::Core core_;

@@ -2,6 +2,7 @@
 #define AUTO_AIM__YOLOV8_HPP
 
 #include <list>
+#include <memory>
 #include <opencv2/opencv.hpp>
 #include <openvino/openvino.hpp>
 #include <string>
@@ -18,9 +19,15 @@ namespace auto_aim
 class YOLOV8 : public YOLOBase
 {
 public:
-  YOLOV8(const std::string & config_path, bool debug);
+  YOLOV8(
+    const std::string & config_path, bool debug,
+    YoloPerformanceMode performance_mode = YoloPerformanceMode::Latency,
+    std::shared_ptr<ov::CompiledModel> shared_model = nullptr);
+
+  std::unique_ptr<YOLOBase> create_worker() const override;
 
   std::list<Armor> detect(const cv::Mat & bgr_img, int frame_count) override;
+  std::list<Lightbar> detect_lightbars(const cv::Mat & bgr_img) override;
 
   std::list<Armor> postprocess(
     double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count) override;
@@ -31,7 +38,9 @@ private:
 
   std::string device_, model_path_;
   std::string save_path_, debug_path_;
+  std::string config_path_;
   bool debug_, use_roi_;
+  YoloPerformanceMode performance_mode_;
 
   const int class_num_ = 2;
   const float nms_threshold_ = 0.3;
@@ -39,7 +48,10 @@ private:
   double min_confidence_, binary_threshold_;
 
   ov::Core core_;
-  ov::CompiledModel compiled_model_;
+  std::shared_ptr<ov::CompiledModel> compiled_model_;
+  ov::InferRequest infer_request_;
+  cv::Mat input_buffer_;
+  cv::Size last_resized_size_{0, 0};
 
   cv::Rect roi_;
   cv::Point2f offset_;

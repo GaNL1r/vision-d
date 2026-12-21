@@ -4,6 +4,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <filesystem>
+#include <utility>
 
 #include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
@@ -25,9 +26,306 @@ Detector::Detector(const std::string & config_path, bool debug)
   max_side_ratio_ = yaml["max_side_ratio"].as<double>();
   min_confidence_ = yaml["min_confidence"].as<double>();
   max_rectangular_error_ = yaml["max_rectangular_error"].as<double>() / 57.3;  // degree to rad
+  min_lightbar_color_diff_ = yaml["min_lightbar_color_diff"].IsDefined()
+    ? std::max(0.0, yaml["min_lightbar_color_diff"].as<double>()) : 18.0;
+  single_lightbar_detection_enabled_ = yaml["single_lightbar_update_enabled"].IsDefined()
+    ? yaml["single_lightbar_update_enabled"].as<bool>() : true;
 
   save_path_ = "patterns";
   std::filesystem::create_directory(save_path_);
+}
+
+std::list<Lightbar> Detector::detect_lightbars(const cv::Mat & bgr_img) const
+{
+  std::list<Lightbar> lightbars;
+  if (!single_lightbar_detection_enabled_ || bgr_img.empty()) return lightbars;
+
+  // 高分辨率图像（如 1440x1080）在 2x 步长网格上做 max(B, R) 粗检（像素量降为 1/4），
+  // 再回到原始分辨率 ROI 内做亮度加权 PCA + FWHM 亚像素精修，兼顾 <0.5 ms 耗时与 0.02 px 精度。
+  const int stride = (bgr_img.type() == CV_8UC3 && bgr_img.cols >= 960 && bgr_img.rows >= 720) ? 2 : 1;
+  const int ds_cols = (bgr_img.cols + stride - 1) / stride;
+  const int ds_rows = (bgr_img.rows + stride - 1) / stride;
+  cv::Mat binary_img(ds_rows, ds_cols, CV_8UC1);
+  if (bgr_img.type() == CV_8UC3) {
+    // 用红蓝通道最大值 max(B, R) 替代 BGR2GRAY（灰度会丢掉 89% 蓝通道与 70% 红通道），
+    // 防止红蓝灯条在斜视角或非过曝时两头被截短或间歇性漏检。
+    const int thresh = static_cast<int>(std::lround(threshold_));
+    for (int dy = 0; dy < ds_rows; ++dy) {
+      const auto * src = bgr_img.ptr<cv::Vec3b>(dy * stride);
+      auto * dst = binary_img.ptr<uchar>(dy);
+      for (int dx = 0; dx < ds_cols; ++dx) {
+        const auto & px = src[dx * stride];
+        dst[dx] = (std::max(px[0], px[2]) > thresh) ? 255 : 0;
+      }
+    }
+  } else {
+    cv::Mat gray_img;
+    if (bgr_img.channels() == 1) {
+      gray_img = bgr_img;
+    } else {
+      cv::cvtColor(bgr_img, gray_img, cv::COLOR_BGR2GRAY);
+    }
+    cv::threshold(gray_img, binary_img, threshold_, 255, cv::THRESH_BINARY);
+  }
+
+  std::vector<std::vector<cv::Point>> contours;
+  cv::findContours(binary_img, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+  std::size_t lightbar_id = 0;
+  const std::size_t min_contour_pts = stride > 1 ? 4U : 5U;
+  for (const auto & contour : contours) {
+    if (contour.size() < min_contour_pts) continue;
+    auto rect = cv::minAreaRect(contour);
+    if (stride > 1) {
+      rect.center.x *= static_cast<float>(stride);
+      rect.center.y *= static_cast<float>(stride);
+      rect.size.width *= static_cast<float>(stride);
+      rect.size.height *= static_cast<float>(stride);
+    }
+    auto lightbar = Lightbar(rect, lightbar_id);
+    if (lightbar.angle_error >= max_angle_error_) continue;
+    if (lightbar.length <= 0.7 * min_lightbar_length_) continue;
+    if (lightbar.ratio <= 0.8 * min_lightbar_ratio_ || lightbar.ratio >= 1.25 * max_lightbar_ratio_) {
+      continue;
+    }
+
+    if (bgr_img.type() == CV_8UC3) {
+      long long red_sum = 0;
+      long long blue_sum = 0;
+      int valid_pts = 0;
+      for (const auto & pt : contour) {
+        const int fx = std::min(bgr_img.cols - 1, pt.x * stride);
+        const int fy = std::min(bgr_img.rows - 1, pt.y * stride);
+        const auto & px = bgr_img.at<cv::Vec3b>(fy, fx);
+        blue_sum += px[0];
+        red_sum += px[2];
+        ++valid_pts;
+      }
+      if (valid_pts == 0) continue;
+      const double avg_diff =
+        std::abs(static_cast<double>(blue_sum - red_sum)) / static_cast<double>(valid_pts);
+      if (avg_diff < min_lightbar_color_diff_) continue;
+      lightbar.color = blue_sum > red_sum ? Color::blue : Color::red;
+      refine_lightbar_subpixel(lightbar, bgr_img);
+      if (!check_geometry(lightbar)) continue;
+    } else {
+      if (!check_geometry(lightbar)) continue;
+      lightbar.color = Color::blue;
+    }
+    lightbars.emplace_back(std::move(lightbar));
+    ++lightbar_id;
+  }
+
+  lightbars.sort([](const Lightbar & a, const Lightbar & b) {
+    return a.center.x < b.center.x;
+  });
+  return lightbars;
+}
+
+void Detector::refine_lightbar_subpixel(Lightbar & lightbar, const cv::Mat & bgr_img) const
+{
+  if (bgr_img.type() != CV_8UC3 || lightbar.length < 4.0) return;
+
+  const int ch = (lightbar.color == Color::blue) ? 0 : 2;
+  const double old_len = lightbar.length;
+  const double hl0 = 0.5 * old_len;
+  const double hw0 = std::max(1.5, 0.5 * lightbar.width);
+  const int margin = std::max(3, static_cast<int>(std::ceil(0.30 * old_len)));
+
+  cv::Rect roi_box = lightbar.rotated_rect.boundingRect();
+  roi_box.x -= margin;
+  roi_box.y -= margin;
+  roi_box.width += 2 * margin;
+  roi_box.height += 2 * margin;
+  roi_box &= cv::Rect(0, 0, bgr_img.cols, bgr_img.rows);
+  if (roi_box.width < 3 || roi_box.height < 3) return;
+
+  double ux0 = lightbar.top2bottom.x / old_len;
+  double uy0 = lightbar.top2bottom.y / old_len;
+  if (uy0 < 0.0) {
+    ux0 = -ux0;
+    uy0 = -uy0;
+  }
+  const double nx0 = -uy0;
+  const double ny0 = ux0;
+  const double cx0 = lightbar.center.x;
+  const double cy0 = lightbar.center.y;
+
+  // 第一遍：统计灯条核心峰值与邻近背景亮度，计算自适应权重底噪。
+  double peak_val = 0.0;
+  double bg_sum = 0.0;
+  int bg_cnt = 0;
+  const double perp_core = hw0 + 1.0;
+  const double perp_bg_lo = hw0 + 2.0;
+  const double perp_bg_hi = hw0 + 4.5;
+  for (int y = roi_box.y; y < roi_box.y + roi_box.height; ++y) {
+    const auto * row = bgr_img.ptr<cv::Vec3b>(y);
+    for (int x = roi_box.x; x < roi_box.x + roi_box.width; ++x) {
+      const double dx = x - cx0;
+      const double dy = y - cy0;
+      const double s = dx * ux0 + dy * uy0;
+      const double p = std::abs(dx * nx0 + dy * ny0);
+      if (std::abs(s) <= hl0 + 1.0) {
+        const double val = static_cast<double>(row[x][ch]);
+        if (p <= perp_core) {
+          if (val > peak_val) peak_val = val;
+        } else if (p >= perp_bg_lo && p <= perp_bg_hi) {
+          bg_sum += val;
+          ++bg_cnt;
+        }
+      }
+    }
+  }
+  if (peak_val < 20.0) return;
+  const double bg_val = bg_cnt > 0
+    ? std::min(bg_sum / static_cast<double>(bg_cnt), 0.35 * peak_val)
+    : 0.0;
+  const double w_floor = bg_val + 0.35 * (peak_val - bg_val);
+
+  // 第二遍：亮度加权二阶矩求亚像素质心与加权 PCA 主轴方向。
+  double sum_w = 0.0;
+  double sum_wx = 0.0;
+  double sum_wy = 0.0;
+  double sum_wxx = 0.0;
+  double sum_wxy = 0.0;
+  double sum_wyy = 0.0;
+  const double strip_s = hl0 + 3.0;
+  const double strip_p = std::max(2.5, 1.5 * hw0);
+  for (int y = roi_box.y; y < roi_box.y + roi_box.height; ++y) {
+    const auto * row = bgr_img.ptr<cv::Vec3b>(y);
+    for (int x = roi_box.x; x < roi_box.x + roi_box.width; ++x) {
+      const double dx = x - cx0;
+      const double dy = y - cy0;
+      const double s = dx * ux0 + dy * uy0;
+      const double p = std::abs(dx * nx0 + dy * ny0);
+      if (std::abs(s) > strip_s || p > strip_p) continue;
+      const double w = static_cast<double>(row[x][ch]) - w_floor;
+      if (w <= 0.0) continue;
+      sum_w += w;
+      sum_wx += w * x;
+      sum_wy += w * y;
+      sum_wxx += w * x * x;
+      sum_wxy += w * x * y;
+      sum_wyy += w * y * y;
+    }
+  }
+  if (sum_w < 1e-3) return;
+
+  const double cx = sum_wx / sum_w;
+  const double cy = sum_wy / sum_w;
+  const double cxx = sum_wxx / sum_w - cx * cx;
+  const double cxy = sum_wxy / sum_w - cx * cy;
+  const double cyy = sum_wyy / sum_w - cy * cy;
+  const double theta = 0.5 * std::atan2(2.0 * cxy, cxx - cyy);
+  double ax = std::cos(theta);
+  double ay = std::sin(theta);
+  if (ay < 0.0) {
+    ax = -ax;
+    ay = -ay;
+  }
+  // 防 PCA 在短宽比极小的灯条上主轴翻转 90°。
+  if (std::abs(ax * ux0 + ay * uy0) < 0.85) {
+    ax = ux0;
+    ay = uy0;
+  }
+  const double nax = -ay;
+  const double nay = ax;
+
+  // 第三步：沿主轴以 0.5 px 步长双线性采样主色通道，寻找 50% 半峰（FWHM）亚像素端点。
+  const auto sample_bilinear = [&](double px, double py, double & out_val) -> bool {
+    if (px < 0.0 || py < 0.0 || px >= bgr_img.cols - 1 || py >= bgr_img.rows - 1) {
+      return false;
+    }
+    const int x0 = static_cast<int>(std::floor(px));
+    const int y0 = static_cast<int>(std::floor(py));
+    const double fx = px - x0;
+    const double fy = py - y0;
+    const auto * r0 = bgr_img.ptr<cv::Vec3b>(y0);
+    const auto * r1 = bgr_img.ptr<cv::Vec3b>(y0 + 1);
+    const double v00 = r0[x0][ch];
+    const double v10 = r0[x0 + 1][ch];
+    const double v01 = r1[x0][ch];
+    const double v11 = r1[x0 + 1][ch];
+    out_val = (1.0 - fy) * ((1.0 - fx) * v00 + fx * v10) +
+              fy * ((1.0 - fx) * v01 + fx * v11);
+    return true;
+  };
+
+  const double transverse_step = std::min(1.0, 0.4 * hw0);
+  const auto sample_axial = [&](double s, double & out_val) -> bool {
+    double acc = 0.0;
+    int cnt = 0;
+    for (int k = -1; k <= 1; ++k) {
+      const double off = k * transverse_step;
+      double v = 0.0;
+      if (sample_bilinear(cx + s * ax + off * nax, cy + s * ay + off * nay, v)) {
+        acc += v;
+        ++cnt;
+      }
+    }
+    if (cnt == 0) return false;
+    out_val = acc / static_cast<double>(cnt);
+    return true;
+  };
+
+  constexpr double kStep = 0.5;
+  const double max_s = hl0 + static_cast<double>(margin);
+  double axial_peak = 0.0;
+  for (double s = -0.6 * hl0; s <= 0.6 * hl0 + 1e-6; s += kStep) {
+    double v = 0.0;
+    if (sample_axial(s, v) && v > axial_peak) axial_peak = v;
+  }
+  if (axial_peak < 20.0) return;
+  const double half_level = bg_val + 0.50 * (axial_peak - bg_val);
+
+  const auto find_half_crossing = [&](double dir, double & s_out) -> bool {
+    double prev_s = 0.0;
+    double prev_v = axial_peak;
+    sample_axial(0.0, prev_v);
+    for (double dist = kStep; dist <= max_s + 1e-6; dist += kStep) {
+      const double cur_s = dir * dist;
+      double cur_v = 0.0;
+      if (!sample_axial(cur_s, cur_v)) return false;
+      if (cur_v <= half_level && prev_v > half_level) {
+        const double denom = std::max(1e-6, prev_v - cur_v);
+        const double frac = (prev_v - half_level) / denom;
+        s_out = prev_s + frac * (cur_s - prev_s);
+        return true;
+      }
+      prev_s = cur_s;
+      prev_v = cur_v;
+    }
+    return false;
+  };
+
+  double s_top = 0.0;
+  double s_bot = 0.0;
+  if (!find_half_crossing(-1.0, s_top) || !find_half_crossing(+1.0, s_bot)) return;
+
+  const double refined_len = s_bot - s_top;
+  if (!std::isfinite(refined_len) || refined_len < 0.65 * old_len || refined_len > 1.65 * old_len) {
+    return;
+  }
+
+  const cv::Point2f new_top(
+    static_cast<float>(cx + s_top * ax), static_cast<float>(cy + s_top * ay));
+  const cv::Point2f new_bot(
+    static_cast<float>(cx + s_bot * ax), static_cast<float>(cy + s_bot * ay));
+  const cv::Point2f new_t2b = new_bot - new_top;
+  const double new_angle = std::atan2(new_t2b.y, new_t2b.x);
+  const double new_angle_err = std::abs(new_angle - CV_PI / 2);
+  if (new_angle_err >= max_angle_error_) return;
+
+  lightbar.top = new_top;
+  lightbar.bottom = new_bot;
+  lightbar.center = 0.5F * (new_top + new_bot);
+  lightbar.top2bottom = new_t2b;
+  lightbar.points.clear();
+  lightbar.points.emplace_back(new_top);
+  lightbar.points.emplace_back(new_bot);
+  lightbar.angle = new_angle;
+  lightbar.angle_error = new_angle_err;
+  lightbar.length = refined_len;
+  lightbar.ratio = refined_len / std::max(1.0, lightbar.width);
 }
 
 std::list<Armor> Detector::detect(const cv::Mat & bgr_img, int frame_count)

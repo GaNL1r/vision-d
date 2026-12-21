@@ -19,6 +19,7 @@ YOLO11::YOLO11(const std::string & config_path, bool debug)
   device_ = yaml["device"].as<std::string>();
   binary_threshold_ = yaml["threshold"].as<double>();
   min_confidence_ = yaml["min_confidence"].as<double>();
+  score_threshold_ = static_cast<float>(min_confidence_);
   int x = 0, y = 0, width = 0, height = 0;
   x = yaml["roi"]["x"].as<int>();
   y = yaml["roi"]["y"].as<int>();
@@ -51,6 +52,11 @@ YOLO11::YOLO11(const std::string & config_path, bool debug)
   model = ppp.build();
   compiled_model_ = core_.compile_model(
     model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+}
+
+std::list<Lightbar> YOLO11::detect_lightbars(const cv::Mat & bgr_img)
+{
+  return detector_.detect_lightbars(bgr_img);
 }
 
 std::list<Armor> YOLO11::detect(const cv::Mat & raw_img, int frame_count)

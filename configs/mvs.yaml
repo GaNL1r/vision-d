@@ -24,15 +24,12 @@ use_roi: false
 #####-----USB相机参数-----#####
 image_width: 640
 image_height: 360
-new_image_width: 1280
-new_image_height: 720
 fov_h: 57.7 #87.7
 fov_v: 56.7 
 new_fov_h: 37 #67
 new_fov_v: 40.9
 usb_frame_rate: 60
 usb_exposure: 305 #1-80000______250
-new_usb_exposure: 320
 usb_gamma: 160
 usb_gain: 10 #0-96
 
@@ -52,7 +49,6 @@ min_armor_ratio: 1
 max_armor_ratio: 5
 max_side_ratio: 1.5
 max_rectangular_error: 25 # degree
-min_confidence: 0.8
 
 #####-----cboard参数-----#####
 quaternion_canid: 0x01
@@ -71,8 +67,6 @@ pitch_offset: 0  # degree 2
 comming_angle: 70 # degree
 leaving_angle: 30 # degree
 decision_speed: 7 # rad/s
-high_speed_delay_time: 0.066 # s
-low_speed_delay_time: 0.015 # s
 
 #####-----shooter参数-----#####
 first_tolerance: 3 # 近距离射击容差，degree
@@ -119,6 +113,5 @@ detect:
   standard_fanblade_path: ./assets/standard_fanblade.jpg
 
 #####-----buff_aimer参数-----#####
-aim_time: 0.200 # s
 wait_time: 0.050 # s
 predict_time: 0.300 # s

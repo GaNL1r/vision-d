@@ -16,9 +16,13 @@ namespace io
 class HikRobot : public CameraBase
 {
 public:
-  HikRobot(double exposure_ms, double gain, const std::string & vid_pid);
+  // frame_rate_fps 是传给 Hikrobot SDK 的请求值，硬件实际采集率需单独测量。
+  HikRobot(double exposure_ms, double gain, double frame_rate_fps, const std::string & vid_pid);
   ~HikRobot() override;
   void read(cv::Mat & img, std::chrono::steady_clock::time_point & timestamp) override;
+  bool read_for(
+    cv::Mat & img, std::chrono::steady_clock::time_point & timestamp,
+    std::chrono::milliseconds timeout) override;
 
 private:
   struct CameraData
@@ -29,6 +33,7 @@ private:
 
   double exposure_us_;
   double gain_;
+  double frame_rate_fps_;
 
   std::thread daemon_thread_;
   std::atomic<bool> daemon_quit_;
@@ -37,7 +42,8 @@ private:
   std::thread capture_thread_;
   std::atomic<bool> capturing_;
   std::atomic<bool> capture_quit_;
-  tools::ThreadSafeQueue<CameraData> queue_;
+  // 算法线程背压时保留最近一帧，避免恢复读取后继续处理排队的旧图像。
+  tools::ThreadSafeQueue<CameraData, true> queue_;
 
   int vid_, pid_;
 

@@ -1,6 +1,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -9,22 +10,27 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "io/camera.hpp"
 #include "io/camera_config.hpp"
 #include "io/gimbal/gimbal.hpp"
+#include "io/gimbal/feedback_time.hpp"
 #ifdef SRM_VISION_WITH_ROS2
 #include "io/ros2/ros2.hpp"
 #endif
 #include "io/usbcamera/usbcamera.hpp"
+#include "tasks/auto_aim/aim_lateral_velocity_filter.hpp"
 #include "tasks/auto_aim/aimer.hpp"
+#include "tasks/auto_aim/planner/planner.hpp"
 #include "tasks/auto_aim/shooter.hpp"
 #include "tasks/auto_aim/solver.hpp"
 #include "tasks/auto_aim/tracker.hpp"
 #include "tasks/auto_aim/yolo.hpp"
 #include "tasks/omniperception/decider.hpp"
 #include "tasks/omniperception/perceptron.hpp"
+#include "tools/async_debug_display.hpp"
 #include "tools/exiter.hpp"
 #include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
@@ -37,13 +43,31 @@ using namespace std::chrono;
 
 const std::string keys =
   "{help h usage ? |                     | 输出命令行参数说明}"
-  "{debug d          | false               | 启用调试可视化}"
-  "{detection-view   | false               | 仅显示原始检测状态}"
-  "{view-camera      | front               | 检测画面: front/left/right}"
   "{@config-path   | configs/sentry.yaml | 位置参数，yaml配置文件路径 }";
 
 namespace
 {
+void reject_runtime_cli_options(int argc, char * const argv[])
+{
+  // OpenCV 会忽略未知参数；运行开关迁入 YAML 后必须显式报错，避免旧参数静默失效。
+  constexpr std::array<const char *, 5> moved_options{
+    "--debug", "-d", "--enable-tx", "--enable-fire", "--detection-view"};
+  for (int index = 1; index < argc; ++index) {
+    const std::string argument(argv[index]);
+    const bool moved_option = std::any_of(
+      moved_options.begin(), moved_options.end(), [&argument](const char * option) {
+        const std::string prefix = std::string(option) + "=";
+        return argument == option || argument.rfind(prefix, 0) == 0;
+      });
+    if (moved_option || argument == "--view-camera" ||
+      argument.rfind("--view-camera=", 0) == 0)
+    {
+      throw std::invalid_argument(
+        "Runtime options moved to runtime.sentry_multithread in YAML");
+    }
+  }
+}
+
 std::vector<const io::CameraConfig *> validate_camera_topology(
   const std::vector<io::CameraConfig> & cameras)
 {
@@ -147,24 +171,71 @@ int main(int argc, char * argv[])
     cli.printMessage();
     return 0;
   }
+  if (!cli.check()) {
+    cli.printErrors();
+    return 2;
+  }
+  reject_runtime_cli_options(argc, argv);
   auto config_path = cli.get<std::string>(0);
-  auto debug = cli.get<bool>("debug");
-  auto detection_view = cli.get<bool>("detection-view");
-  auto view_camera = cli.get<std::string>("view-camera");
   auto yaml = tools::load(config_path);
-  auto gimbal_command_enabled =
-    yaml["gimbal_command_enabled"] ? yaml["gimbal_command_enabled"].as<bool>() : true;
+  const YAML::Node runtime_root = yaml["runtime"];
+  if (runtime_root && !runtime_root.IsMap()) {
+    throw std::invalid_argument("runtime must be a YAML map");
+  }
+  YAML::Node runtime(YAML::NodeType::Map);
+  if (runtime_root) {
+    const auto configured_runtime = runtime_root["sentry_multithread"];
+    if (configured_runtime) runtime = configured_runtime;
+  }
+  if (runtime && !runtime.IsMap()) {
+    throw std::invalid_argument("runtime.sentry_multithread must be a YAML map");
+  }
+  const auto read_runtime_bool = [&runtime](const char * key, bool fallback) {
+    const auto value = runtime[key];
+    return value ? value.as<bool>() : fallback;
+  };
+  const auto read_runtime_string = [&runtime](const char * key, const char * fallback) {
+    const auto value = runtime[key];
+    return value ? value.as<std::string>() : std::string(fallback);
+  };
+  const auto enable_tx = read_runtime_bool("enable_tx", false);
+  const auto enable_fire = read_runtime_bool("enable_fire", false);
+  const auto debug = read_runtime_bool("debug", false);
+  const auto detection_view = read_runtime_bool("detection_view", false);
+  const auto view_camera = read_runtime_string("view_camera", "front");
+  // 火控位依赖控制 TX，禁止只启用开火而不发送云台指令。
+  if (enable_fire && !enable_tx) {
+    throw std::invalid_argument(
+      "runtime.sentry_multithread.enable_fire requires enable_tx");
+  }
+  // 两个哨兵入口共用配置弹速，避免跟踪与实际规划使用不同的弹道初速。
+  const bool use_configured_aim_speed = yaml["aim_bullet_speed_mps"].IsDefined();
+  const double configured_aim_speed = use_configured_aim_speed
+      ? yaml["aim_bullet_speed_mps"].as<double>() : 0.0;
+  if (use_configured_aim_speed &&
+      (!std::isfinite(configured_aim_speed) ||
+       configured_aim_speed < 10.0 || configured_aim_speed > 25.0)) {
+      throw std::invalid_argument("Invalid aim_bullet_speed_mps configuration");
+  }
+  const double aim_lateral_velocity_tau_ms = yaml["aim_lateral_velocity_tau_ms"]
+      ? yaml["aim_lateral_velocity_tau_ms"].as<double>() : 0.0;
   // 目标水平距离超过该值(m)时禁止开火，未配置时默认 5m
   auto max_shoot_distance =
     yaml["max_shoot_distance"] ? yaml["max_shoot_distance"].as<double>() : 5.0;
   // 仅用于画面显示未开火原因（与 shooter 内部读的是同一个键）
-  auto auto_fire = yaml["auto_fire"] ? yaml["auto_fire"].as<bool>() : false;
+  const auto auto_fire = enable_fire;
   auto camera_configs = io::load_camera_configs(config_path);
   auto uvc_camera_configs = validate_camera_topology(camera_configs);
+  const auto & front_camera_config =
+    io::camera_config_for_role(camera_configs, "front");
+  const auto serial_send_to_image_offset_us =
+    yaml["serial_send_to_image_microseconds"]
+      ? yaml["serial_send_to_image_microseconds"].as<long long>() : 0LL;
   const auto & view_camera_config = io::camera_config_for_role(camera_configs, view_camera);
 
-  if (!gimbal_command_enabled) {
-    tools::logger()->warn("[Gimbal] Command output disabled by configuration.");
+  if (!enable_tx) {
+    tools::logger()->warn(
+      "[Gimbal] Command output disabled; set runtime.sentry_multithread.enable_tx in YAML.");
   }
 
   auto display_available =
@@ -185,11 +256,17 @@ int main(int argc, char * argv[])
   if (show_detection_window) {
     tools::logger()->info("[Detection] Showing raw detection view for '{}'.", view_camera);
   }
+  std::unique_ptr<tools::AsyncDebugDisplay> debug_display;
+  if (show_debug_window || show_detection_window) {
+    // 所有实时预览窗口统一交由独占异步显示线程渲染与刷新，避免主控循环被 imshow/waitKey 阻塞。
+    debug_display = std::make_unique<tools::AsyncDebugDisplay>(33ms);
+  }
 
 #ifdef SRM_VISION_WITH_ROS2
   io::ROS2 ros2;
 #endif
   io::Gimbal gimbal(config_path);
+  if (enable_tx) gimbal.start_periodic_tx();
   io::Camera camera(config_path);
   std::vector<std::unique_ptr<io::USBCamera>> uvc_cameras;
   std::vector<io::USBCamera *> uvc_camera_ptrs;
@@ -204,7 +281,9 @@ int main(int argc, char * argv[])
   auto_aim::Solver solver(config_path);
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Aimer aimer(config_path);
-  auto_aim::Shooter shooter(config_path);
+  auto_aim::AimLateralVelocityFilter aim_velocity_filter(aim_lateral_velocity_tau_ms);
+  auto_aim::Planner planner(config_path);
+  auto_aim::Shooter shooter(config_path, enable_fire);
 
   omniperception::Decider decider(config_path);
   auto uvc_debug_role =
@@ -237,7 +316,10 @@ int main(int argc, char * argv[])
 
   while (!exiter.exit()) {
     camera.read(img, timestamp);
-    Eigen::Quaterniond q = gimbal.q(timestamp - 1ms);
+    const auto gimbal_pose_query_at = io::gimbal_feedback_query_time(
+      timestamp, front_camera_config.exposure_ms,
+      std::chrono::microseconds{serial_send_to_image_offset_us});
+    Eigen::Quaterniond q = gimbal.q(gimbal_pose_query_at);
     recorder.record(img, q, timestamp);
     /// 自瞄核心逻辑
     solver.set_R_gimbal2world(q);
@@ -309,6 +391,13 @@ int main(int argc, char * argv[])
     // ==================================================
 
     io::Command command{false, false, 0, 0};
+    double command_yaw_vel = 0.0;
+    double command_yaw_acc = 0.0;
+    double command_pitch_vel = 0.0;
+    double command_pitch_acc = 0.0;
+    bool planner_fire_allowed = false;
+    const bool planner_fire_gate_required =
+      current_state != "switching" && current_state != "lost";
 
     /// 全向感知逻辑
     if (locked_turn) {
@@ -347,16 +436,66 @@ int main(int argc, char * argv[])
         command.shoot = false;
         command.yaw = gimbal_pos[0];
         command.pitch = gimbal_pos[1];  // 保持当前俯仰，避免 pitch 归零
+        planner.reset_tx_yaw();
       } else if (current_state == "lost") {
         command = decider.decide(detection_queue);
         command.yaw = tools::limit_rad(command.yaw + gimbal_pos[0]);
+        planner.reset_tx_yaw();
       } else {
-        command = aimer.aim(targets, timestamp, gimbal.state().bullet_speed);
+        const auto feedback = gimbal.state();
+        const double aim_bullet_speed = use_configured_aim_speed
+            ? configured_aim_speed : feedback.bullet_speed;
+        auto aim_targets = targets;
+        if (!aim_targets.empty()) {
+          // 仅替换瞄准副本的横向速度，避免选板后短时速度更新被飞行时间放大。
+          aim_targets.front() = aim_velocity_filter.apply(
+              targets.front(), timestamp, tracker.target_generation());
+        }
+        command = aimer.aim_with_explicit_speed(
+          aim_targets, timestamp, aim_bullet_speed);
+        if (!targets.empty() && command.control && aimer.debug_aim_point.valid &&
+            aimer.debug_aim_point.armor_id >= 0) {
+          // Aimer 与 Planner 使用同一物理板；反馈用于 yaw 初态和开火对准。
+          auto target = aim_targets.front();
+          const auto planning_time = std::chrono::steady_clock::now();
+          target.predict(planning_time);
+          auto_aim::SwitchPreview switch_preview{};
+          // 串口回传 pitch 使用固件符号；Planner 的 pitch 位置和速度统一转换到轨迹符号。
+          const auto_aim::PlannerState planner_state{
+            feedback.yaw, feedback.yaw_vel, -feedback.pitch, -feedback.pitch_vel};
+          auto plan = planner.plan(
+            target, aim_bullet_speed, planner_state,
+            aimer.debug_aim_point.armor_id, &aimer, &switch_preview);
+          // 发送状态沿真实时间推进；换板角度由预览轨迹交接，不能把目标阶跃直接下发。
+          planner.prepare_control_yaw(
+            plan, tracker.target_generation(), aimer.debug_aim_point.armor_id,
+            planner_state, std::chrono::steady_clock::now(),
+            &switch_preview, planning_time);
+          if (plan.diagnostic_valid && plan.control) {
+            command.control = true;
+            command.yaw = plan.tx_yaw;
+            command.pitch = plan.pitch;
+            planner_fire_allowed = plan.fire;
+            command_yaw_vel = plan.tx_yaw_vel_rad_s;
+            command_yaw_acc = plan.tx_yaw_acc_rad_s2;
+            command_pitch_vel = plan.pitch_vel;
+            command_pitch_acc = plan.pitch_acc;
+          } else {
+            command = {false, false, feedback.yaw, feedback.pitch};
+          }
+        } else {
+          command = {false, false, feedback.yaw, feedback.pitch};
+          planner.reset_tx_yaw();
+        }
       }
     }
 
     /// 发射逻辑
-    command.shoot = shooter.shoot(command, aimer, targets, gimbal_pos);
+    const bool shooter_allows_fire = shooter.shoot(command, aimer, targets, gimbal_pos);
+    command.shoot = enable_fire && shooter_allows_fire &&
+      (planner_fire_gate_required
+         ? planner_fire_allowed
+         : (!locked_turn && current_state != "switching"));
     // command.shoot = false;
 
     /// 距离限制：目标水平距离超过 max_shoot_distance 时不开火
@@ -371,8 +510,8 @@ int main(int argc, char * argv[])
     // ========== 开火状态（画面显示：判定 vs 实际发出） ==========
     FireIndicator fire;
     fire.decision = command.shoot;  // 自瞄判定（已含 5m 闸门）
-    // gimbal.send 里 mode = (control && fire) ? 1 : 0，只有 mode==1 才会下发开火位
-    fire.sent = gimbal_command_enabled && command.control && command.shoot;
+    // 这里只表示视觉侧提交了开火请求；真实串口写入状态由 TX 统计单独记录。
+    fire.sent = enable_tx && command.control && command.shoot;
     fire.distance = target_distance;
     if (command.shoot) {
       fire_decision_seen = true;
@@ -384,7 +523,7 @@ int main(int argc, char * argv[])
 
     fire.detail = fire.decision ? "dec=1" : "dec=0";
     if (fire.distance >= 0) fire.detail += fmt::format(" | dist {:.2f}m", fire.distance);
-    fire.detail += fire.sent ? " | sent=YES(mode1)" : " | sent=no";
+    fire.detail += fire.sent ? " | queued=YES(tx thread)" : " | queued=no";
     if (!fire.decision) {
       if (targets.empty())
         fire.detail += " | no target";
@@ -401,11 +540,14 @@ int main(int argc, char * argv[])
     }
     // ==================================================
 
-    if (gimbal_command_enabled) {
-      // ========== 锁定转向期间传计算出的角速度，而非 0 ==========
-      double yaw_vel = locked_turn ? locked_yaw_vel : 0.0;
-      gimbal.send(command.control, command.shoot, command.yaw, yaw_vel, 0, command.pitch, 0, 0);
-      // ==================================================
+    if (enable_tx) {
+      // 视觉线程只覆盖最新指令；周期 TX 线程按固定节拍读取单槽邮箱，避免帧率决定发送率。
+      const double yaw_vel = locked_turn ? locked_yaw_vel : command_yaw_vel;
+      gimbal.update_latest_command(io::VisionToGimbal{
+        command.control, command.shoot, static_cast<float>(command.yaw),
+        static_cast<float>(yaw_vel), locked_turn ? 0.0F : static_cast<float>(command_yaw_acc),
+        static_cast<float>(command.pitch),
+        static_cast<float>(command_pitch_vel), static_cast<float>(command_pitch_acc)});
     }
 
 #ifdef SRM_VISION_WITH_ROS2
@@ -416,25 +558,6 @@ int main(int argc, char * argv[])
 #endif
 
     if (debug) {
-      auto debug_img = img.clone();
-      auto detection_source = front_target_detected && omni_target_detected ? "front+omni"
-                              : front_target_detected                       ? "front"
-                              : omni_target_detected                        ? "omni"
-                                                                            : "none";
-      auto detection_color = front_target_detected || omni_target_detected ? cv::Scalar{0, 255, 0}
-                                                                           : cv::Scalar{0, 0, 255};
-      tools::draw_text(
-        debug_img, fmt::format("[{}] target: {}", current_state, detection_source), {10, 30},
-        detection_color);
-
-      // 开火状态：第一行大字，第二行明细（距离 / 是否真的发出 / 未开火原因）
-      tools::draw_text(debug_img, fire.title, {10, 85}, fire_color(fire.display_fire), 1.6, 4);
-      tools::draw_text(debug_img, fire.detail, {10, 118}, {205, 205, 205}, 0.7, 2);
-
-      for (const auto & armor : armors) {
-        tools::draw_points(debug_img, armor.points, {0, 255, 255});
-      }
-
       nlohmann::json data;
       data["target_detected"] = front_target_detected || omni_target_detected ? 1 : 0;
       data["front_target_detected"] = front_target_detected ? 1 : 0;
@@ -455,22 +578,7 @@ int main(int argc, char * argv[])
       }
 
       if (!targets.empty()) {
-        auto target = targets.front();
-        for (const auto & xyza : target.armor_xyza_list()) {
-          auto image_points =
-            solver.reproject_armor(xyza.head(3), xyza[3], target.armor_type, target.name);
-          tools::draw_points(debug_img, image_points, {0, 255, 0});
-        }
-
-        if (current_state != "switching") {
-          auto aim_point = aimer.debug_aim_point;
-          auto image_points = solver.reproject_armor(
-            aim_point.xyza.head(3), aim_point.xyza[3], target.armor_type, target.name);
-          tools::draw_points(
-            debug_img, image_points,
-            aim_point.valid ? cv::Scalar{0, 0, 255} : cv::Scalar{255, 0, 0});
-        }
-
+        const auto & target = targets.front();
         auto x = target.ekf_x();
         data["x"] = x[0];
         data["vx"] = x[1];
@@ -478,7 +586,10 @@ int main(int argc, char * argv[])
         data["vy"] = x[3];
         data["z"] = x[4];
         data["vz"] = x[5];
-        data["a"] = x[6] * 57.3;
+        const auto center_ypr = target.center_ypr();
+        data["a"] = center_ypr[0] * 57.3;
+        data["center_pitch"] = center_ypr[1] * 57.3;
+        data["center_roll"] = center_ypr[2] * 57.3;
         data["w"] = x[7];
         data["r"] = x[8];
         data["l"] = x[9];
@@ -488,6 +599,13 @@ int main(int argc, char * argv[])
         data["residual_pitch"] = target.ekf().data.at("residual_pitch");
         data["residual_distance"] = target.ekf().data.at("residual_distance");
         data["residual_angle"] = target.ekf().data.at("residual_angle");
+        data["residual_armor_roll"] = target.ekf().data.at("residual_armor_roll");
+        data["residual_armor_pitch"] = target.ekf().data.at("residual_armor_pitch");
+        data["residual_armor_yaw"] = target.ekf().data.at("residual_armor_yaw");
+        data["residual_uvl_angle"] = target.ekf().data.at("residual_uvl_angle");
+        data["residual_uvl_center_u"] = target.ekf().data.at("residual_uvl_center_u");
+        data["residual_uvl_center_v"] = target.ekf().data.at("residual_uvl_center_v");
+        data["residual_uvl_length"] = target.ekf().data.at("residual_uvl_length");
         data["nis"] = target.ekf().data.at("nis");
         data["nees"] = target.ekf().data.at("nees");
         data["nis_fail"] = target.ekf().data.at("nis_fail");
@@ -499,19 +617,87 @@ int main(int argc, char * argv[])
       data["gimbal_yaw"] = gimbal_pos[0] * 57.3;
       data["gimbal_pitch"] = -gimbal_pos[1] * 57.3;
       data["bullet_speed"] = gimbal_state.bullet_speed;
+      data["aim_bullet_speed_mps"] = use_configured_aim_speed
+          ? configured_aim_speed : gimbal_state.bullet_speed;
+      data["aim_bullet_speed_from_config"] = use_configured_aim_speed ? 1 : 0;
+      data["gimbal_command_enabled"] = enable_tx ? 1 : 0;
+      data["enable_fire"] = enable_fire ? 1 : 0;
       data["cmd_control"] = command.control ? 1 : 0;
       data["cmd_yaw"] = command.yaw * 57.3;
       data["cmd_pitch"] = command.pitch * 57.3;
       data["cmd_shoot"] = command.shoot ? 1 : 0;
-      plotter->plot(data);
+      const auto tx_stats = gimbal.tx_stats();
+      data["tx_host_write_rate_hz"] = tx_stats.host_write_rate_hz;
+      data["tx_host_control_write_rate_hz"] = tx_stats.host_control_write_rate_hz;
+      data["tx_host_write_interval_ms"] = tx_stats.host_write_interval_ms;
+      data["vision_command_update_rate_hz"] = tx_stats.vision_command_update_rate_hz;
+      data["tx_command_age_ms"] = tx_stats.command_age_ms;
+      data["tx_last_yaw_deg"] = tx_stats.last_yaw_deg;
+      data["tx_last_pitch_deg"] = tx_stats.last_pitch_deg;
+      data["tx_last_fire_flag"] = tx_stats.last_fire_flag;
+      data["tx_write_failures_total"] = tx_stats.write_failures;
+      data["periodic_tx_enabled"] = tx_stats.periodic_tx_enabled ? 1 : 0;
+      plotter->plot(std::move(data));
 
-      if (show_debug_window) {
-        cv::resize(debug_img, debug_img, {}, 0.5, 0.5);
-        cv::imshow("sentry_multithread_debug", debug_img);
+      if (show_debug_window && debug_display &&
+          debug_display->ready_for_frame("sentry_multithread_debug")) {
+        auto frame_image = img;
+        auto state_snapshot = current_state;
+        const std::string detection_source =
+          front_target_detected && omni_target_detected ? "front+omni"
+          : front_target_detected                       ? "front"
+          : omni_target_detected                        ? "omni"
+                                                        : "none";
+        const cv::Scalar detection_color = front_target_detected || omni_target_detected
+          ? cv::Scalar{0, 255, 0} : cv::Scalar{0, 0, 255};
+        auto fire_snapshot = fire;
+        auto armors_snapshot = armors;
+        auto targets_snapshot = targets;
+        auto solver_snapshot = solver;
+        const auto aim_point_snapshot = aimer.debug_aim_point;
+        debug_display->submit(
+          "sentry_multithread_debug",
+          [frame_image = std::move(frame_image), state_snapshot = std::move(state_snapshot),
+           detection_source, detection_color, fire_snapshot = std::move(fire_snapshot),
+           armors_snapshot = std::move(armors_snapshot),
+           targets_snapshot = std::move(targets_snapshot),
+           solver_snapshot = std::move(solver_snapshot), aim_point_snapshot]() {
+            auto debug_img = frame_image.clone();
+            tools::draw_text(
+              debug_img, fmt::format("[{}] target: {}", state_snapshot, detection_source),
+              {10, 30}, detection_color);
+            tools::draw_text(
+              debug_img, fire_snapshot.title, {10, 85},
+              fire_color(fire_snapshot.display_fire), 1.6, 4);
+            tools::draw_text(
+              debug_img, fire_snapshot.detail, {10, 118}, {205, 205, 205}, 0.7, 2);
+            for (const auto & armor : armors_snapshot) {
+              tools::draw_points(debug_img, armor.points, {0, 255, 255});
+            }
+            if (!targets_snapshot.empty()) {
+              const auto & target = targets_snapshot.front();
+              for (const auto & xyza : target.armor_xyza_list()) {
+                auto image_points = solver_snapshot.reproject_armor(
+                  xyza.head(3), xyza[3], target.armor_type, target.name);
+                tools::draw_points(debug_img, image_points, {0, 255, 0});
+              }
+              if (state_snapshot != "switching") {
+                auto image_points = solver_snapshot.reproject_armor(
+                  aim_point_snapshot.xyza.head(3), aim_point_snapshot.xyza[3],
+                  target.armor_type, target.name);
+                tools::draw_points(
+                  debug_img, image_points,
+                  aim_point_snapshot.valid ? cv::Scalar{0, 0, 255} : cv::Scalar{255, 0, 0});
+              }
+            }
+            cv::resize(debug_img, debug_img, {}, 0.5, 0.5);
+            return debug_img;
+          });
       }
     }
 
-    if (show_detection_window) {
+    if (show_detection_window && debug_display &&
+        debug_display->ready_for_frame("sentry_detection_view")) {
       cv::Mat selected_image;
       std::list<auto_aim::Armor> selected_armors;
       if (view_camera == "front") {
@@ -523,19 +709,25 @@ int main(int argc, char * argv[])
           selected_armors = std::move(frame->armors);
         }
       }
-      cv::imshow(
+      auto fire_snapshot = fire;
+      auto camera_name = view_camera;
+      debug_display->submit(
         "sentry_detection_view",
-        make_detection_view(selected_image, selected_armors, view_camera, fire));
+        [selected_image = std::move(selected_image),
+         selected_armors = std::move(selected_armors),
+         camera_name = std::move(camera_name),
+         fire_snapshot = std::move(fire_snapshot)]() {
+          return make_detection_view(selected_image, selected_armors, camera_name, fire_snapshot);
+        });
     }
 
     // ========== 更新 prev_state（必须在循环末尾） ==========
     prev_state = current_state;
 
-    if ((show_debug_window || show_detection_window) && cv::waitKey(1) == 'q') break;
+    if (debug_display && debug_display->quit_requested()) break;
   }
 
-  if (show_debug_window) cv::destroyWindow("sentry_multithread_debug");
-  if (show_detection_window) cv::destroyWindow("sentry_detection_view");
+  if (debug_display) debug_display->stop();
 
   return 0;
 }
