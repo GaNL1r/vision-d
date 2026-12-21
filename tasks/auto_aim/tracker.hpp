@@ -226,8 +226,20 @@ public:
     std::chrono::steady_clock::time_point t, bool use_enemy_color = true);
 
 private:
+  enum class ArmorEkfPitchFilter
+  {
+    off,
+    only_tall,
+    only_short
+  };
+
+  bool armor_pitch_allowed(double pitch_rad) const;
+  void filter_armors_by_ekf_pitch(std::list<Armor> & armors);
+
   Solver & solver_;
   Color enemy_color_;
+  ArmorEkfPitchFilter armor_ekf_pitch_filter_ = ArmorEkfPitchFilter::off;
+  double armor_ekf_pitch_threshold_rad_ = 0.0;
   int min_detect_count_;
   int max_temp_lost_count_;
   int detect_count_;

@@ -138,6 +138,39 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
       ? yaml["uvl_snap_full_armor_endpoint_gate_px"].as<double>()
       : uvl_snap_full_armor_endpoint_gate_px_;
   enemy_color_ = (yaml["enemy_color"].as<std::string>() == "red") ? Color::red : Color::blue;
+  const auto ekf_pitch_filter_node = yaml["ekf_armor_pitch_filter"];
+  if (ekf_pitch_filter_node && !ekf_pitch_filter_node.IsNull()) {
+    if (!ekf_pitch_filter_node.IsScalar()) {
+      throw std::runtime_error(
+        "Invalid ekf_armor_pitch_filter: expected false, tall, or short");
+    }
+    const std::string value = ekf_pitch_filter_node.Scalar();
+    if (value == "false" || value == "False" || value == "FALSE") {
+      armor_ekf_pitch_filter_ = ArmorEkfPitchFilter::off;
+    } else if (value == "tall" || value == "Tall" || value == "TALL") {
+      armor_ekf_pitch_filter_ = ArmorEkfPitchFilter::only_tall;
+    } else if (value == "short" || value == "Short" || value == "SHORT") {
+      armor_ekf_pitch_filter_ = ArmorEkfPitchFilter::only_short;
+    } else {
+      throw std::runtime_error(
+        "Invalid ekf_armor_pitch_filter: expected false, tall, or short, got '" + value + "'");
+    }
+  }
+  const auto ekf_pitch_threshold_node = yaml["ekf_armor_pitch_threshold_deg"];
+  if (ekf_pitch_threshold_node.IsDefined()) {
+    const double threshold_deg = ekf_pitch_threshold_node.as<double>();
+    if (!std::isfinite(threshold_deg) || threshold_deg < -90.0 || threshold_deg > 90.0) {
+      throw std::runtime_error(
+        "Invalid ekf_armor_pitch_threshold_deg: expected finite value in [-90, 90]");
+    }
+    armor_ekf_pitch_threshold_rad_ = threshold_deg * CV_PI / 180.0;
+  }
+  if (armor_ekf_pitch_filter_ != ArmorEkfPitchFilter::off) {
+    tools::logger()->info(
+      "[Tracker] EKF armor pitch filter={} threshold={:.3f} deg",
+      armor_ekf_pitch_filter_ == ArmorEkfPitchFilter::only_tall ? "tall" : "short",
+      armor_ekf_pitch_threshold_rad_ * 180.0 / CV_PI);
+  }
   min_detect_count_ = yaml["min_detect_count"].as<int>();//连续检测到目标的最小次数
   max_temp_lost_count_ = yaml["max_temp_lost_count"].as<int>();//连续丢失目标的最大次数
   outpost_max_temp_lost_count_ = yaml["outpost_max_temp_lost_count"].as<int>();//前哨站连续丢失目标的最大次数
@@ -644,6 +677,35 @@ bool Tracker::observation_accepted() const { return observation_accepted_; }
 
 ArmorName Tracker::tracked_label() const { return tracked_label_; }
 
+bool Tracker::armor_pitch_allowed(double pitch_rad) const
+{
+  if (armor_ekf_pitch_filter_ == ArmorEkfPitchFilter::off) return true;
+  if (!std::isfinite(pitch_rad)) return false;
+  if (armor_ekf_pitch_filter_ == ArmorEkfPitchFilter::only_tall) {
+    return pitch_rad >= armor_ekf_pitch_threshold_rad_;
+  }
+  return pitch_rad < armor_ekf_pitch_threshold_rad_;
+}
+
+void Tracker::filter_armors_by_ekf_pitch(std::list<Armor> & armors)
+{
+  if (armor_ekf_pitch_filter_ == ArmorEkfPitchFilter::off) return;
+  for (auto it = armors.begin(); it != armors.end();) {
+    Armor observed = *it;
+    try {
+      if (!solver_.solve(observed) ||
+          !armor_pitch_allowed(observed.ypd_in_world[1])) {
+        it = armors.erase(it);
+        continue;
+      }
+    } catch (const cv::Exception &) {
+      it = armors.erase(it);
+      continue;
+    }
+    ++it;
+  }
+}
+
 const Target * Tracker::diagnostic_target() const
 {
   // 未捕获目标或丢失后的旧 EKF 不参与逐帧统计；更新后当帧丢失仍保留诊断。
@@ -896,6 +958,13 @@ std::list<Target> Tracker::track(
   }
   // 过滤掉非我方装甲板
   armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
+  // 可选高低板过滤：只允许指定 pitch 区间的装甲板进入后续关联与 EKF。
+  filter_armors_by_ekf_pitch(armors);
+  const bool ekf_pitch_filter_active =
+    armor_ekf_pitch_filter_ != ArmorEkfPitchFilter::off;
+  // 高度过滤开启时禁用独立灯条更新/吸附，避免未经高低判定的灯条绕过过滤进入 EKF。
+  const std::list<Lightbar> * effective_lightbars =
+    ekf_pitch_filter_active ? nullptr : &lightbars;
 
   // 过滤前哨站顶部装甲板
   // armors.remove_if([this](const auto_aim::Armor & a) {
@@ -925,7 +994,8 @@ std::list<Target> Tracker::track(
   }//如果是lost状态，则寻找优先级最高的装甲板
 
   else {
-    found = update_target(armors, t, std::nullopt, endpoint_range_shadow, &lightbars);
+    found = update_target(
+      armors, t, std::nullopt, endpoint_range_shadow, effective_lightbars);
   }
 
   state_machine(found);
@@ -986,6 +1056,9 @@ std::tuple<DetectionResult, std::list<Target>> Tracker::track(
       state_ = "lost";
     }
   }
+
+  filter_armors_by_ekf_pitch(armors);
+  filter_armors_by_ekf_pitch(temp_target.armors);
 
   // 优先选择靠近图像中心的装甲板
   armors.sort([](const Armor & a, const Armor & b) {

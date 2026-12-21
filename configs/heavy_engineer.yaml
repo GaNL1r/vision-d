@@ -101,6 +101,13 @@ max_temp_lost_count: 25
 outpost_max_temp_lost_count: 75
 candidate_target_separation_m: 0.65 # m，候选目标必须与主目标预测装甲板保持的最小距离
 
+# 旋转靶高低装甲板 EKF 过滤：false=不开启；tall=只允许高装甲板进入 EKF；short=只允许低装甲板进入 EKF。
+# 分界值为装甲板世界系仰角 pitch（ypd_in_world[1]），单位 degree；
+# tall 接受 pitch >= 阈值，short 接受 pitch < 阈值。默认 false，其他兵种无需配置也不受影响。
+# 开启后独立单灯条更新会被禁用，避免未经高低板判定的灯条绕过过滤。
+ekf_armor_pitch_filter: false
+ekf_armor_pitch_threshold_deg: 0.0
+
 # Tracker/EKF 参数。P0 对角线顺序：[x,vx,y,vy,z,vz,rot_z,角速度,r,l,h,rot_y,rot_x]。
 # 平移、半径和高度方差单位为 m² 或 (m/s)²；SO(3)姿态与角速度方差单位为 rad² 或 (rad/s)²。
 balance_radius: 0.2 # m，哨兵旧版双装甲目标半径
