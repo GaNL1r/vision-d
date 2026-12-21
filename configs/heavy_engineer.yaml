@@ -45,7 +45,7 @@ cameras:
   - role: front
     type: hikrobot
     vid_pid: "2bdf:0001"
-    exposure_ms: 3.0 # ms，WUST 重装曝光 3000us
+    exposure_ms: 3 # ms，WUST 重装曝光 3000us
     gain: 16.0114 # WUST 重装增益
     frame_rate_fps: 90 # 帧/秒，WUST 重装采集 90fps
     yaw_offset_deg: 0
@@ -105,8 +105,8 @@ candidate_target_separation_m: 0.65 # m，候选目标必须与主目标预测�
 # 分界值为装甲板世界系仰角 pitch（ypd_in_world[1]），单位 degree；
 # tall 接受 pitch >= 阈值，short 接受 pitch < 阈值。默认 false，其他兵种无需配置也不受影响。
 # 开启后独立单灯条更新会被禁用，避免未经高低板判定的灯条绕过过滤。
-ekf_armor_pitch_filter: false
-ekf_armor_pitch_threshold_deg: 0.0
+ekf_armor_pitch_filter: short
+ekf_armor_pitch_threshold_deg: -7.0
 
 # Tracker/EKF 参数。P0 对角线顺序：[x,vx,y,vy,z,vz,rot_z,角速度,r,l,h,rot_y,rot_x]。
 # 平移、半径和高度方差单位为 m² 或 (m/s)²；SO(3)姿态与角速度方差单位为 rad² 或 (rad/s)²。
@@ -175,7 +175,7 @@ tracker_max_prediction_gap: 0.15 # s，需高于 0.1 s 告警阈值；间隔超�
 
 #####-----aimer参数-----#####
 yaw_offset: 0.3 # degree，WUST 重装 base_yaw_offset
-pitch_offset: -1.5 # degree，WUST 重装 base_pitch_offset
+pitch_offset: -3 # degree，WUST 重装 base_pitch_offset
 comming_angle: 78 # degree；78+15=93° > 90°，消除四板高速选板死区（调参时需保持 comming_angle + leaving_angle > 90°）
 leaving_angle: 15 # degree；小陀螺迎面板模式离去角上限，超过即提前切下一块迎面板
 left_yaw_offset: -1
@@ -291,7 +291,7 @@ t_camera2gimbal: [0.1494489214016518, 0.07391177370844366, -0.04207533773203042]
 runtime:
   heavy_engineer:
     enable_tx: true
-    enable_fire: true
+    enable_fire: false
     show: true
     debug_udp: true
     debug_jsonl_path: logs/heavy_engineer.jsonl
